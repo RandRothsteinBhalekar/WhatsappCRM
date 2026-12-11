@@ -1,7 +1,6 @@
 import {
   sendInteractiveButtons,
   sendInteractiveList,
-  sendMediaMessage,
   sendTextMessage,
   type InteractiveButton,
   type InteractiveListSection,
@@ -9,6 +8,7 @@ import {
 } from '@/lib/whatsapp/meta-api'
 import type { InteractiveMessagePayload } from '@/lib/whatsapp/interactive'
 import { decrypt } from '@/lib/whatsapp/encryption'
+import { sendOutboundMedia } from '@/lib/whatsapp/outbound-image'
 import {
   phoneVariants,
   isRecipientNotAllowedError,
@@ -261,7 +261,7 @@ export async function engineSendMedia(
   )
 
   const attempt = async (phone: string): Promise<string> => {
-    const r = await sendMediaMessage({
+    const r = await sendOutboundMedia({
       phoneNumberId,
       accessToken,
       to: phone,

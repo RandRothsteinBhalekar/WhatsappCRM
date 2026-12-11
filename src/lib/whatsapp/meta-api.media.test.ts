@@ -76,6 +76,18 @@ describe("sendMediaMessage — payload shape", () => {
       sendMediaMessage({ ...BASE, link: "", kind: "image" }),
     ).rejects.toThrow(/requires a link/);
   });
+
+  it("sends an uploaded media id and does not include a link", async () => {
+    await sendMediaMessage({
+      ...BASE,
+      kind: "image",
+      mediaId: "media-1",
+      caption: "Gridline",
+    });
+    expect(captured?.type).toBe("image");
+    expect(captured?.image).toEqual({ id: "media-1", caption: "Gridline" });
+    expect(captured?.image?.link).toBeUndefined();
+  });
 });
 
 describe("sendMediaMessage — link encoding", () => {

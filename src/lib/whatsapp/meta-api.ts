@@ -427,13 +427,54 @@ export interface SendMediaMessageArgs {
   accessToken: string
   to: string
   kind: MediaKind
-  /** Public URL Meta fetches at send time. */
-  link: string
+  /**
+   * Public URL Meta fetches at send time. Required unless `mediaId` is set.
+   * Prefer uploading the bytes and passing `mediaId` for images: Meta's own
+   * fetch times out against some store CDNs (error 131053).
+   */
+  link?: string
+  /** Id from `uploadWhatsAppMedia`. When set, Meta does not fetch `link`. */
+  mediaId?: string
   /** Optional caption — Meta caps at 1024 chars. Documents + images + videos accept it; audio does NOT. */
   caption?: string
   /** Document-only. Shown in the recipient's chat as the file name. Ignored for image/video/audio. */
   filename?: string
   contextMessageId?: string
+}
+
+export interface UploadWhatsAppMediaArgs {
+  phoneNumberId: string
+  accessToken: string
+  bytes: Uint8Array
+  mimeType: string
+  filename: string
+}
+
+/**
+ * Upload bytes to the phone number's media library.
+ * The returned id is sent in place of a link so Meta never downloads the
+ * store URL itself.
+ */
+export async function uploadWhatsAppMedia(
+  args: UploadWhatsAppMediaArgs,
+): Promise<{ id: string }> {
+  const { phoneNumberId, accessToken, bytes, mimeType, filename } = args
+  const form = new FormData()
+  form.append('messaging_product', 'whatsapp')
+  form.append('type', mimeType)
+  form.append('file', new Blob([new Uint8Array(bytes)], { type: mimeType }), filename)
+
+  const response = await fetch(`${META_API_BASE}/${phoneNumberId}/media`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: form,
+  })
+  if (!response.ok) {
+    await throwMetaError(response, `Meta media upload error: ${response.status}`)
+  }
+  const data = (await response.json()) as { id?: string }
+  if (!data.id) throw new Error('Meta media upload did not return an id.')
+  return { id: data.id }
 }
 
 /**
@@ -465,15 +506,17 @@ export function encodeMediaLink(link: string): string {
 export async function sendMediaMessage(
   args: SendMediaMessageArgs,
 ): Promise<MetaSendResult> {
-  const { phoneNumberId, accessToken, to, kind, link: rawLink, caption, filename, contextMessageId } = args
-  if (!rawLink) throw new Error('sendMediaMessage requires a link.')
-  const link = encodeMediaLink(rawLink)
+  const { phoneNumberId, accessToken, to, kind, link: rawLink, mediaId, caption, filename, contextMessageId } = args
+  if (!mediaId && !rawLink) throw new Error('sendMediaMessage requires a link or a media id.')
   const url = `${META_API_BASE}/${phoneNumberId}/messages`
 
   // Audio accepts neither caption nor filename per Meta's spec — adding
   // either yields a 400. image/video/document accept a caption; only
-  // document accepts a filename.
-  const media: Record<string, unknown> = { link }
+  // document accepts a filename. An uploaded media id skips Meta's fetch
+  // of the public URL.
+  const media: Record<string, unknown> = mediaId
+    ? { id: mediaId }
+    : { link: encodeMediaLink(rawLink!) }
   if (caption && kind !== 'audio') media.caption = caption
   if (kind === 'document' && filename) media.filename = filename
 

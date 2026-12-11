@@ -24,7 +24,6 @@ import type { SupabaseClient } from '@/lib/db/supabase-types';
 import {
   sendTextMessage,
   sendTemplateMessage,
-  sendMediaMessage,
   sendInteractiveButtons,
   sendInteractiveList,
   type MediaKind,
@@ -35,6 +34,7 @@ import {
   type InteractiveMessagePayload,
 } from '@/lib/whatsapp/interactive';
 import { decrypt, encrypt, isLegacyFormat } from '@/lib/whatsapp/encryption';
+import { sendOutboundMedia } from '@/lib/whatsapp/outbound-image';
 import { supabaseAdmin } from '@/lib/flows/admin-client';
 import {
   phoneVariants,
@@ -359,7 +359,7 @@ export async function sendMessageToConversation(
       return result.messageId;
     }
     if (isMediaKind) {
-      const result = await sendMediaMessage({
+      const result = await sendOutboundMedia({
         phoneNumberId: config.phone_number_id,
         accessToken,
         to: phone,
