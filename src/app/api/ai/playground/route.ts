@@ -3,6 +3,8 @@ import { requireRole, toErrorResponse } from '@/lib/auth/account'
 import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit'
 import { loadAiConfig } from '@/lib/ai/config'
 import { composeGroundedReply } from '@/lib/ai/compose-reply'
+import { finalizeOutbound } from '@/lib/ai/finalize-reply'
+import { productUrlsInMessages } from '@/lib/ai/query'
 import { AiError, type ChatMessage } from '@/lib/ai/types'
 import { getT } from '@/lib/i18n/translate'
 
@@ -79,7 +81,21 @@ export async function POST(request: Request) {
       messages,
       mode: 'auto_reply',
     })
-    return NextResponse.json({ reply: composed.text, handoff: composed.handoff })
+    const finalized = finalizeOutbound({
+      text: composed.text,
+      retrieval: composed.retrieval,
+      shownUrls: productUrlsInMessages(messages),
+    })
+    return NextResponse.json({
+      reply: finalized.text,
+      handoff: composed.handoff,
+      images: finalized.images.map((img) => ({
+        id: img.item.id,
+        name: img.item.name,
+        caption: img.caption,
+        imageUrl: img.imageUrl,
+      })),
+    })
   } catch (err) {
     if (err instanceof AiError) {
       return NextResponse.json(

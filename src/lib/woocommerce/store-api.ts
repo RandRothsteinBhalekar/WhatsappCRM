@@ -30,6 +30,8 @@ export interface WooProduct {
   imageUrls?: string[]
   /** SKU when the API provides one (REST v3). */
   sku?: string | null
+  /** Category names from the store (used to derive material). */
+  categoryNames?: string[]
 }
 
 /** Gallery images kept per product for visual matching. */
@@ -151,6 +153,9 @@ export function mapStoreProduct(raw: StoreProductRaw): WooProduct | null {
       sizeSlug = inferred.sizeSlug
     }
   }
+  const categoryNames = (raw.categories ?? [])
+    .map((c) => c.name?.trim())
+    .filter((n): n is string => !!n)
   return {
     id: raw.id,
     name: raw.name,
@@ -166,6 +171,7 @@ export function mapStoreProduct(raw: StoreProductRaw): WooProduct | null {
     sku: raw.sku?.trim() || null,
     blurb,
     included: includedItemsFrom(raw.short_description, raw.description),
+    categoryNames,
   }
 }
 

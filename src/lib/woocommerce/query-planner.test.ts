@@ -376,3 +376,58 @@ describe('planConversation — relations to an anchor product', () => {
     expect(planConversation([`${BLUSH}\nOk looks good need to place order`]).relation).toBeFalsy()
   })
 })
+
+describe('planConversation — human follow-ups', () => {
+  it('does not treat a photo-fallback system hint as a sizes question', () => {
+    const plan = planConversation([
+      'Customer sent a product photo. Caption: Do you have this kind of bed spreads?. [System: Vision could not describe this photo. Match the closest catalogue products from the caption only; ask for the product link or design name only if nothing fits.]',
+    ])
+    expect(plan.intent).not.toBe('sizes')
+  })
+
+  it('anchors a swipe-reply to a photo on the closest catalogue match', () => {
+    // Quotes are single-line in context (whitespace collapsed).
+    const quote =
+      'Customer sent a product photo. Caption: bedspread [Photo looks like: Type: quilt cover set; Colour: white; Pattern: floral] [Closest catalogue match: Vintage Ink Bloom 7-Piece Set – Rosewood Petal]'
+    const plan = planConversation([`${formatQuote(quote)}\nWhat pattern is this?`], {
+      designs: ['Vintage Ink Bloom', 'Heritage Motif'],
+    })
+    expect(plan.intent).toBe('search')
+    expect(plan.designs).toContain('Vintage Ink Bloom')
+    expect(plan.photo).toBeFalsy()
+  })
+
+  it('treats "different products?" as other_design so shown designs can be excluded', () => {
+    const plan = planConversation(['different products?'])
+    expect(plan.relation?.kind).toBe('other_design')
+  })
+
+  it('sets wantsPhotos for pics / show designs', () => {
+    expect(planConversation(['Show different pattern images?']).wantsPhotos).toBe(true)
+    expect(planConversation(['pics please']).wantsPhotos).toBe(true)
+  })
+
+  it('understands Hinglish price and size abbreviations', () => {
+    expect(planConversation(['King ka rate kya hai bhai']).sizeSlugs).toContain('king')
+    expect(planConversation(['KS size hai?']).sizeSlugs).toContain('king-single')
+    expect(planConversation(['queen 7 pc']).pieces).toBe(7)
+  })
+
+  it('treats bare PP as none, not a catalogue browse', () => {
+    expect(planConversation(['PP']).intent).toBe('none')
+    expect(planConversation(['rate?']).intent).toBe('none')
+  })
+
+  it('treats a damage complaint as non-product', () => {
+    expect(planConversation(['My sheet arrived torn']).intent).toBe('none')
+  })
+
+  it('flags Rajai and Dohar as unsupported online products', () => {
+    expect(planConversation(['Rajai price?']).unsupportedProduct).toBe('rajai')
+    expect(planConversation(['Show dohar']).unsupportedProduct).toBe('dohar')
+  })
+})
+
+function formatQuote(quoted: string): string {
+  return `[Customer replied to: "${quoted.replace(/"/g, "'")}"]`
+}

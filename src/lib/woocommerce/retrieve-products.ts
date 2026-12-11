@@ -32,6 +32,11 @@ export interface CatalogueSelection {
   headline: string
   /** Contact name and phone, when the caller loaded them for an order. */
   customer?: CatalogueCustomer | null
+  /**
+   * Catalogue ids of the closest visual matches on a customer-photo turn
+   * (tier 0). Finalize sends only these as photos when set.
+   */
+  photoMatchIds?: number[]
 }
 
 export interface SelectOptions {
@@ -42,6 +47,8 @@ export interface SelectOptions {
   customerTurns?: string[]
   /** Product links in the last bot reply; the anchor when a relation turn has no quote. */
   anchorUrls?: string[]
+  /** Product links already shared earlier in this conversation (browse rotation). */
+  shownUrls?: string[]
 }
 
 export interface ProductRetrieval extends CatalogueSelection {
@@ -131,6 +138,24 @@ function diversify(items: CatalogueItem[], limit: number, key = (i: CatalogueIte
     }
   }
   return [...first, ...rest].slice(0, limit)
+}
+
+/** At most one row per key — used for "different designs" so colourways of one design do not fill the list. */
+function diversifyUnique(
+  items: CatalogueItem[],
+  limit: number,
+  key: (i: CatalogueItem) => string,
+): CatalogueItem[] {
+  const seen = new Set<string>()
+  const out: CatalogueItem[] = []
+  for (const item of items) {
+    if (out.length >= limit) break
+    const k = key(item).toLowerCase()
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push(item)
+  }
+  return out
 }
 
 function sizesLine(items: CatalogueItem[]): string {
@@ -457,11 +482,13 @@ function selectPhotoTiers(
   const match: MatchLevel = baseMatch === 'none' ? 'none' : tierMatch
   const items = picked.length > 0 ? picked : dedupeDesignColor(ranked).slice(0, MAX_EXCERPTS)
   const scope = describeScope(plan)
+  const photoMatchIds = t0.map((i) => i.id)
 
   return {
     items,
     facts,
     match,
+    photoMatchIds: photoMatchIds.length > 0 ? photoMatchIds : undefined,
     headline:
       match === 'exact'
         ? 'Here is the closest match from our store:'
@@ -480,11 +507,12 @@ export function formatCatalogueExcerpt(item: CatalogueItem): string {
     item.included ? `Includes: ${item.included}` : null,
     item.size ? `Size: ${item.size}` : null,
     item.colorName ? `Colour: ${item.colorName}` : null,
+    item.material ? `Material: ${item.material}` : null,
     item.threadCount,
     item.priceLabel,
     item.inStock ? 'In stock' : 'Out of stock',
     item.permalink,
-    item.imageUrl ? `Image: ${item.imageUrl}` : null,
+    item.imageUrl ? `Image URL (use [[IMAGE:${item.id}]] to send): yes` : null,
   ]
     .filter(Boolean)
     .join(' | ')
@@ -615,6 +643,20 @@ export function resolveAnchor(
  * filter. An empty core is an honest miss: a fact that says so, plus the
  * closest options, never a silent widening.
  */
+function shownDesignsOf(
+  items: CatalogueItem[],
+  shownUrls: string[] | undefined,
+): Set<string> {
+  const shown = new Set((shownUrls ?? []).map(normalizePermalink))
+  const designs = new Set<string>()
+  for (const item of items) {
+    if (shown.has(normalizePermalink(item.permalink))) {
+      designs.add(normalizeName(item.design))
+    }
+  }
+  return designs
+}
+
 function selectRelation(
   items: CatalogueItem[],
   plan: PlannedQuery,
@@ -622,6 +664,47 @@ function selectRelation(
 ): CatalogueSelection {
   const relation = plan.relation as PlannedRelation
   const anchor = resolveAnchor(items, plan.anchorRef ?? null, opts.anchorUrls ?? [])
+  // "different products / patterns" with no single anchor: exclude every
+  // design already shown and keep size/type from the plan.
+  if (!anchor && relation.kind === 'other_design') {
+    const shownDesigns = shownDesignsOf(items, opts.shownUrls)
+    const typeNames: ProductType[] = plan.types.length > 0 ? plan.types : []
+    const sizes = plan.sizeSlugs
+    const typeOk = (i: CatalogueItem) =>
+      typeNames.length === 0 || typeNames.includes(i.type)
+    const sizeOk = (i: CatalogueItem) =>
+      sizes.length === 0 || (i.sizeSlug != null && sizes.includes(i.sizeSlug))
+    const colorOk = (i: CatalogueItem) =>
+      !relation.keepColor ||
+      plan.colors.length === 0 ||
+      i.colorFamilies.some((f) => plan.colors.includes(f))
+    const core = items.filter(
+      (i) =>
+        typeOk(i) &&
+        sizeOk(i) &&
+        colorOk(i) &&
+        (shownDesigns.size === 0 || !shownDesigns.has(normalizeName(i.design))),
+    )
+    const pool = inStockFirst(core.length > 0 ? core : items.filter(typeOk))
+    // One row per design so "different products" is not three colourways of one design.
+    const picked = diversifyUnique(pool, MAX_EXCERPTS, (i) => normalizeName(i.design))
+    const facts = [
+      shownDesigns.size > 0
+        ? `Customer wants different designs from the ${shownDesigns.size} already shown.`
+        : 'Customer wants different designs / products.',
+    ]
+    if (plan.wantsPhotos) {
+      facts.push(
+        'Customer wants photos: include [[IMAGE:id]] for each recommended row that lists an Image URL (max 3). One short intro line only.',
+      )
+    }
+    return {
+      items: picked,
+      facts,
+      match: core.length > 0 ? 'exact' : 'partial',
+      headline: 'Here are some other designs:',
+    }
+  }
   if (!anchor) {
     return {
       items: [],
@@ -648,14 +731,30 @@ function selectRelation(
   const sharedBase = items.filter((i) => typeOk(i) && sizeOk(i))
 
   const common = [`The customer means ${anchor.name}.`]
-  const hit = (core: CatalogueItem[], wants: string, headline: string): CatalogueSelection => ({
-    items: diversify(inStockFirst(core), MAX_EXCERPTS),
+  const byDesign = (i: CatalogueItem) => normalizeName(i.design)
+  const hit = (
+    core: CatalogueItem[],
+    wants: string,
+    headline: string,
+    uniqueByDesign = false,
+  ): CatalogueSelection => ({
+    items: uniqueByDesign
+      ? diversifyUnique(inStockFirst(core), MAX_EXCERPTS, byDesign)
+      : diversify(inStockFirst(core), MAX_EXCERPTS),
     facts: [...common, wants, `Matching products: ${core.length}.`],
     match: 'exact',
     headline,
   })
-  const miss = (closest: CatalogueItem[], wants: string, fact: string, headline: string): CatalogueSelection => ({
-    items: diversify(inStockFirst(closest), MAX_EXCERPTS),
+  const miss = (
+    closest: CatalogueItem[],
+    wants: string,
+    fact: string,
+    headline: string,
+    uniqueByDesign = false,
+  ): CatalogueSelection => ({
+    items: uniqueByDesign
+      ? diversifyUnique(inStockFirst(closest), MAX_EXCERPTS, byDesign)
+      : diversify(inStockFirst(closest), MAX_EXCERPTS),
     facts: [...common, wants, fact],
     match: 'none',
     headline,
@@ -670,7 +769,7 @@ function selectRelation(
       const headline = keepColor
         ? `Here are other ${scope} in ${colorWord}:`
         : `Here are other ${scope} designs:`
-      if (core.length > 0) return hit(core, wants, headline)
+      if (core.length > 0) return hit(core, wants, headline, true)
       const closest = sharedBase.filter((i) => !sameDesign(i))
       const names = distinctColorNames(closest, MAX_COLOR_NAMES).join(', ')
       return miss(
@@ -680,6 +779,7 @@ function selectRelation(
           ? `We do not have another pattern in ${colorWord} for ${scope}. Other patterns in ${scope} come in: ${names || 'no other colours'}.`
           : `We do not have another pattern in ${scope}.`,
         `We don't have another pattern in ${scope}, but here are the closest options:`,
+        true,
       )
     }
     case 'other_color': {
@@ -763,20 +863,59 @@ function selectRelation(
   }
 }
 
+function unsupportedFacts(plan: PlannedQuery): string[] {
+  if (plan.unsupportedProduct === 'rajai') {
+    return [
+      'Jaipuri Rajai / Razai is not listed as a separate product on the live online catalogue. Tell the customer honestly and offer the closest alternatives we do stock (quilt cover sets, bedsheet sets, comforters). Do not invent a Rajai link or price.',
+    ]
+  }
+  if (plan.unsupportedProduct === 'dohar') {
+    return [
+      'Dohar is not listed as a separate product on the live online catalogue. Tell the customer honestly and offer the closest alternatives we do stock (quilt cover sets, bedsheet sets, comforters). Do not invent a Dohar link or price.',
+    ]
+  }
+  return []
+}
+
+function photoWantFact(plan: PlannedQuery): string[] {
+  if (!plan.wantsPhotos) return []
+  return [
+    'Customer wants photos: include [[IMAGE:id]] for each recommended row that lists an Image URL (max 3). One short intro line only — captions carry name, price and link.',
+  ]
+}
+
 /** Pure catalogue filter + facts for one plan. */
 export function selectFromCatalogue(
   items: CatalogueItem[],
   plan: PlannedQuery,
   opts: SelectOptions = {},
 ): CatalogueSelection {
-  if (plan.intent === 'none' || items.length === 0) {
+  if (items.length === 0) {
     return { items: [], facts: [], match: 'none', headline: '' }
+  }
+  if (plan.intent === 'none') {
+    const facts = [...unsupportedFacts(plan), ...photoWantFact(plan)]
+    if (facts.length === 0) return { items: [], facts: [], match: 'none', headline: '' }
+    // Unsupported product with no filters: still surface a few alternatives.
+    if (plan.unsupportedProduct) {
+      return {
+        items: diversify(inStockFirst(items), MAX_EXCERPTS),
+        facts,
+        match: 'none',
+        headline: 'Here are a few products we do stock online:',
+      }
+    }
+    return { items: [], facts, match: 'none', headline: '' }
   }
 
   if (plan.intent === 'browse') {
+    const shown = new Set((opts.shownUrls ?? []).map(normalizePermalink))
     const stocked = inStockFirst(items)
+    // Prefer products the customer has not already been shown.
+    const unseen = stocked.filter((i) => !shown.has(normalizePermalink(i.permalink)))
+    const pool = unseen.length >= MAX_EXCERPTS ? unseen : stocked
     const byType = new Map<ProductType, CatalogueItem[]>()
-    for (const item of stocked) {
+    for (const item of pool) {
       const list = byType.get(item.type) ?? []
       list.push(item)
       byType.set(item.type, list)
@@ -796,6 +935,14 @@ export function selectFromCatalogue(
     }
     if (items.some((i) => i.type === 'comforter')) {
       facts.push('Comforters come in one Standard size.')
+    }
+    if (shown.size > 0) {
+      facts.push(`Products already shown this chat: ${shown.size}. Prefer different designs.`)
+    }
+    if (plan.wantsPhotos) {
+      facts.push(
+        'Customer wants photos: include [[IMAGE:id]] for each recommended row that lists an Image URL (max 3). One short intro line only — captions carry name, price and link.',
+      )
     }
     return {
       items: picked,
@@ -929,6 +1076,7 @@ export function selectFromCatalogue(
   const photoText = photoQueryText(opts.customerTurns)
   if (photoText) pool = rankPhotoMatches(pool, photoText)
   const scope = describeScope(plan)
+  facts.push(...unsupportedFacts(plan), ...photoWantFact(plan))
   if (plan.intent === 'order') {
     return orderSelection(items, pool, res.match, facts, opts)
   }
@@ -1101,12 +1249,19 @@ export async function retrieveCatalogue(
     citedPermalinks?: string[]
     customer?: CatalogueCustomer | null
     anchorUrls?: string[]
+    shownUrls?: string[]
   } = {},
 ): Promise<ProductRetrieval> {
   const loaded = await loadAccountCatalogue(db, accountId, opts.loadSnapshot)
   const configured = loaded.configured
   const snapshot = loaded.snapshot
-  if (!snapshot) return emptyRetrieval(configured)
+  if (!snapshot) {
+    const empty = emptyRetrieval(configured)
+    if (configured) {
+      empty.facts = ['Catalogue temporarily unavailable — retry shortly.']
+    }
+    return empty
+  }
   try {
     const plan = planConversation(customerTurns, { designs: snapshot.designs })
     const selection = selectFromCatalogue(snapshot.items, plan, {
@@ -1114,6 +1269,7 @@ export async function retrieveCatalogue(
       customer: opts.customer,
       customerTurns,
       anchorUrls: opts.anchorUrls,
+      shownUrls: opts.shownUrls,
     })
     return {
       configured,

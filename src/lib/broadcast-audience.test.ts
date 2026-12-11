@@ -46,6 +46,17 @@ function cappedPostgrest(tables: Record<string, Row[]>) {
           filters.push((row) => row[col] !== value);
           return builder;
         },
+        is(col: string, value: null) {
+          filters.push((row) => row[col] == null);
+          void value;
+          return builder;
+        },
+        not(col: string, op: string, value: unknown) {
+          if (op === 'is' && value === null) {
+            filters.push((row) => row[col] != null);
+          }
+          return builder;
+        },
         ilike(col: string, pattern: string) {
           const needle = pattern.replace(/%/g, '').toLowerCase();
           filters.push((row) =>
@@ -305,7 +316,8 @@ describe('countAudience', () => {
   it('counts "all" with a head request', async () => {
     const { db, requests } = cappedPostgrest({ contacts: contacts(2812) });
     expect(await countAudience(db, { type: 'all' })).toBe(2812);
-    expect(requests).toEqual([{ table: 'contacts', inValues: 0, head: true }]);
+    // Opted-out scan (page) then the head count for "all".
+    expect(requests.some((r) => r.table === 'contacts' && r.head)).toBe(true);
   });
 
   it('subtracts a large exclude list from "all"', async () => {

@@ -13,6 +13,8 @@ import {
   lastBotTurnProductUrls,
   latestUserMessage,
   previousAssistantMessage,
+  previousAssistantMessages,
+  productUrlsInMessages,
   recentCustomerTurns,
 } from './query'
 import {
@@ -62,6 +64,8 @@ export async function composeGroundedReply(args: {
   const { db, accountId, config, messages, mode } = args
 
   const previousAssistant = previousAssistantMessage(messages)
+  const previousAssistants = previousAssistantMessages(messages)
+  const shownUrls = productUrlsInMessages(messages)
   const [knowledge, retrieval] = await Promise.all([
     retrieveKnowledge(db, accountId, config, latestUserMessage(messages)),
     loadContact(db, args.contactId).then((customer) =>
@@ -69,6 +73,7 @@ export async function composeGroundedReply(args: {
         citedPermalinks: productUrls(previousAssistant ?? ''),
         customer,
         anchorUrls: lastBotTurnProductUrls(messages),
+        shownUrls,
       }),
     ),
   ])
@@ -80,9 +85,7 @@ export async function composeGroundedReply(args: {
     products: retrieval.excerpts,
     catalogueFacts: retrieval.facts,
   })
-  const sharedUrls = messages
-    .filter((m) => m.role === 'assistant')
-    .flatMap((m) => productUrls(m.content))
+  const sharedUrls = shownUrls
   const usages: (AiUsage | null)[] = []
   const handoff = (reason: string): ComposedReply => ({
     text: '',
@@ -125,8 +128,13 @@ export async function composeGroundedReply(args: {
     if (!text) return null
     return { text, handoff: false, outcome: 'fallback', usages, retrieval }
   }
-  const insteadOfHandoff = (reason: string): ComposedReply =>
-    orderReply() ?? catalogueReply() ?? handoff(reason)
+  const insteadOfHandoff = (reason: string): ComposedReply => {
+    const alt = orderReply() ?? catalogueReply()
+    // Keep the original failure reason so callers (live tests, logs) can
+    // tell a provider outage from a deliberate catalogue list.
+    if (alt) return { ...alt, handoffReason: reason }
+    return handoff(reason)
+  }
 
   const maxRateLimitWaitMs = mode === 'auto_reply' ? AUTO_REPLY_RATE_LIMIT_WAIT_MS : undefined
   // A provider failure that survives generateReply's retries must not leave
@@ -154,6 +162,7 @@ export async function composeGroundedReply(args: {
     text: first.text,
     retrieval,
     previousAssistant,
+    previousAssistants,
     sharedUrls,
     allowRetry: true,
   })
@@ -179,6 +188,7 @@ export async function composeGroundedReply(args: {
     text: second.text,
     retrieval,
     previousAssistant,
+    previousAssistants,
     sharedUrls,
     allowRetry: false,
   })

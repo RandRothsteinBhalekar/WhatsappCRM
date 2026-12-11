@@ -112,10 +112,13 @@ describe('selectFromCatalogue — same colour, different pattern', () => {
 })
 
 describe('selectFromCatalogue — different pattern alone', () => {
-  it('lists other designs in any colour, same type and size', () => {
+  it('lists other designs in any colour, same type and size (one row per design)', () => {
     const { plan, sel } = select([withQuote('Do you have a different pattern?')])
     expect(plan.relation).toEqual({ kind: 'other_design', keepColor: false })
-    expect(ids(sel.items)).toEqual([24, 25, 26, 27])
+    // 24 and 27 are both Rosalia Bloom — only one colourway is kept.
+    expect(ids(sel.items)).toEqual([24, 25, 26])
+    const designs = sel.items.map((i) => i.design.toLowerCase())
+    expect(new Set(designs).size).toBe(designs.length)
   })
 })
 
@@ -206,11 +209,18 @@ describe('selectFromCatalogue — similar and cheaper', () => {
 })
 
 describe('selectFromCatalogue — no anchor', () => {
-  it('asks which product instead of guessing', () => {
+  it('lists other designs when there is no anchor (excludes already-shown when provided)', () => {
     const { plan, sel } = select(['Same colour but different pattern'])
     expect(plan.relation).toEqual({ kind: 'other_design', keepColor: true })
-    expect(sel.items).toEqual([])
-    expect(sel.facts.join('\n')).toMatch(/Ask which product they mean/)
+    expect(sel.items.length).toBeGreaterThan(0)
+    expect(sel.facts.join('\n')).toMatch(/different designs/i)
+  })
+
+  it('returns at most one row per design for other_design', () => {
+    const { plan, sel } = select(['different products?'])
+    expect(plan.relation?.kind).toBe('other_design')
+    const designs = sel.items.map((i) => i.design.toLowerCase())
+    expect(new Set(designs).size).toBe(designs.length)
   })
 })
 

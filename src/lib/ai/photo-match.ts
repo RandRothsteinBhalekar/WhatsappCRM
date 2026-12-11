@@ -231,6 +231,12 @@ export async function matchCataloguePhoto(args: MatchPhotoArgs): Promise<PhotoMa
     withTimeout(visualWork, args.visualBudgetMs ?? VISUAL_BUDGET_MS, [] as VisualMatch[], 'visual ranking'),
   ])
 
+  if (!description) {
+    console.warn(
+      `[photo match] no vision description (describeMs=${timings.describe ?? 'n/a'}, visualCandidates=${visual.length})`,
+    )
+  }
+
   const textItems = description
     ? selectFromCatalogue(items, planConversation([photoTurnText(description)], { designs: args.snapshot.designs }), {
         customerTurns: [photoTurnText(description)],

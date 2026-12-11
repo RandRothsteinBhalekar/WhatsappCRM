@@ -235,3 +235,29 @@ describe('buildProductListReply', () => {
     expect(text).toContain('Leafora Serenity 3-Piece Quilt Cover Set – Marigold Ember — Queen — $89.00 AUD')
   })
 })
+
+describe('guardProductReply — placeholders and prior duplicates', () => {
+  it('retries when the draft copies a knowledge-base [LINK] placeholder', () => {
+    const out = guardProductReply({
+      text: 'Sure! Explore designs here: [QUEEN 6-PIECE LINK]',
+      retrieval: ORANGE,
+      previousAssistant: null,
+      allowRetry: true,
+    })
+    expect(out.action).toBe('retry')
+    if (out.action === 'retry') expect(out.reason).toBe('placeholder')
+  })
+
+  it('detects a duplicate against an earlier bot message, not only the last one', () => {
+    const list = buildProductListReply(ORANGE)
+    const out = guardProductReply({
+      text: list,
+      retrieval: ORANGE,
+      previousAssistant: 'Here is a photo caption',
+      previousAssistants: [list, 'Here is a photo caption'],
+      allowRetry: true,
+    })
+    expect(out.action).toBe('retry')
+    if (out.action === 'retry') expect(out.reason).toBe('duplicate')
+  })
+})

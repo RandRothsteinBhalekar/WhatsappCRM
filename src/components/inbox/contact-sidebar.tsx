@@ -157,6 +157,11 @@ export function ContactSidebar({ contact }: ContactSidebarProps) {
             {contact.company && (
               <p className="text-xs text-muted-foreground">{contact.company}</p>
             )}
+            {contact.marketing_opt_out_at && (
+              <p className="mt-2 rounded-md bg-muted px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                Opted out of promotions
+              </p>
+            )}
           </div>
 
           {/* Phone */}

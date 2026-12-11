@@ -93,3 +93,24 @@ export function previousAssistantMessage(messages: ChatMessage[]): string | null
   }
   return null
 }
+
+/** Every assistant turn in the context window, oldest first. */
+export function previousAssistantMessages(messages: ChatMessage[]): string[] {
+  return messages.filter((m) => m.role === 'assistant').map((m) => m.content)
+}
+
+/**
+ * Every product URL the bot has already shared in this conversation
+ * (text replies and image captions). Used to rotate browse results and
+ * to avoid re-attaching the same photo.
+ */
+export function productUrlsInMessages(messages: ChatMessage[]): string[] {
+  const urls = new Set<string>()
+  for (const m of messages) {
+    if (m.role !== 'assistant') continue
+    for (const match of m.content.match(LINK_IN_TEXT_RE) ?? []) {
+      urls.add(match.replace(/[.,;:!?]+$/, ''))
+    }
+  }
+  return [...urls]
+}

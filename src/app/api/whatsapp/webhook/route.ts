@@ -23,6 +23,13 @@ import { resumeAwaitingReply, runAutomationsForTrigger } from '@/lib/automations
 import { dispatchInboundToFlows } from '@/lib/flows/engine'
 import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
 import { enrichInboundMediaText } from '@/lib/ai/enrich-inbound-media'
+import {
+  DELETE_DATA_HANDOFF_NOTE,
+  detectOptOutIntent,
+  OPT_IN_CONFIRM,
+  OPT_OUT_CONFIRM,
+} from '@/lib/ai/opt-out'
+import { engineSendText } from '@/lib/flows/meta-send'
 import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
 import {
   applyBroadcastRecipientStatus,
@@ -824,6 +831,19 @@ async function processMessage(
   // trigger installed in migration 003).
   await flagBroadcastReplyIfAny(accountId, contactRecord.id)
 
+  // Promotional opt-out / opt-in / deletion request — handled before flows
+  // and AI so STOP never gets a product pitch. Confirm only after the DB
+  // write succeeds.
+  const inboundTextEarly = contentText ?? message.text?.body ?? ''
+  const optOutHandled = await handleMarketingOptOut({
+    accountId,
+    configOwnerUserId,
+    contactId: contactRecord.id,
+    conversationId: conversation.id,
+    text: inboundTextEarly,
+  })
+  if (optOutHandled) return
+
   // ============================================================
   // Flow runner dispatch.
   //
@@ -1431,4 +1451,82 @@ async function findOrCreateConversation(
   }
 
   return { conversation: newConv, created: true }
+}
+
+/**
+ * STOP / unsubscribe / START / "delete my data". Returns true when the
+ * inbound was fully handled (caller should skip flows + AI). Never throws.
+ */
+async function handleMarketingOptOut(args: {
+  accountId: string
+  configOwnerUserId: string
+  contactId: string
+  conversationId: string
+  text: string
+}): Promise<boolean> {
+  const intent = detectOptOutIntent(args.text)
+  if (!intent) return false
+  const db = supabaseAdmin()
+  try {
+    if (intent === 'opt_out') {
+      const { error } = await db
+        .from('contacts')
+        .update({ marketing_opt_out_at: new Date().toISOString() })
+        .eq('id', args.contactId)
+        .eq('account_id', args.accountId)
+      if (error) {
+        console.error('[webhook] marketing opt-out update failed:', error)
+        return true
+      }
+      await engineSendText({
+        accountId: args.accountId,
+        userId: args.configOwnerUserId,
+        conversationId: args.conversationId,
+        contactId: args.contactId,
+        text: OPT_OUT_CONFIRM,
+        aiGenerated: true,
+      })
+      return true
+    }
+    if (intent === 'opt_in') {
+      const { error } = await db
+        .from('contacts')
+        .update({ marketing_opt_out_at: null })
+        .eq('id', args.contactId)
+        .eq('account_id', args.accountId)
+      if (error) {
+        console.error('[webhook] marketing opt-in update failed:', error)
+        return true
+      }
+      await engineSendText({
+        accountId: args.accountId,
+        userId: args.configOwnerUserId,
+        conversationId: args.conversationId,
+        contactId: args.contactId,
+        text: OPT_IN_CONFIRM,
+        aiGenerated: true,
+      })
+      return true
+    }
+    // delete_data: pause AI and leave a note — never claim deletion.
+    await db
+      .from('conversations')
+      .update({
+        ai_autoreply_disabled: true,
+        ai_handoff_summary: DELETE_DATA_HANDOFF_NOTE,
+      })
+      .eq('id', args.conversationId)
+    await engineSendText({
+      accountId: args.accountId,
+      userId: args.configOwnerUserId,
+      conversationId: args.conversationId,
+      contactId: args.contactId,
+      text: "I've passed your privacy request to our team — someone will follow up here shortly.",
+      aiGenerated: true,
+    })
+    return true
+  } catch (err) {
+    console.error('[webhook] marketing opt-out handler failed:', err)
+    return true
+  }
 }

@@ -1,7 +1,12 @@
 import { normalizePermalink, type CatalogueItem } from '@/lib/woocommerce/catalogue'
+import type { PlannedQuery } from '@/lib/woocommerce/query-planner'
 
 /** Text sent when the only thing the reply said was the product list. */
 export const PHOTO_INTRO_FALLBACK = 'Here are the product photos:'
+
+/** When every candidate photo was already sent earlier in the chat. */
+export const PHOTOS_ALREADY_SENT =
+  'Those are the photos above. Would you like to see other designs?'
 
 /**
  * Caption under a product photo: the name, then size and price, then the
@@ -11,6 +16,67 @@ export const PHOTO_INTRO_FALLBACK = 'Here are the product photos:'
 export function productImageCaption(item: CatalogueItem): string {
   const detail = [item.size, item.priceLabel].filter(Boolean).join(' — ')
   return [item.name, detail, item.permalink].filter(Boolean).join('\n')
+}
+
+const BARE_ACK_RE =
+  /^(Sure|Okay|Ok|Here(?:\s+you\s+go)?|Of course|Absolutely|Yes)[!.,]?\s*(?:\p{Extended_Pictographic}\uFE0F?\s*)*$/iu
+
+/** True when the intro is empty, the generic fallback, or a bare acknowledgement. */
+export function isThinPhotoIntro(text: string): boolean {
+  const t = text.trim()
+  if (!t) return true
+  if (t === PHOTO_INTRO_FALLBACK) return true
+  return BARE_ACK_RE.test(t)
+}
+
+export interface PhotoIntroArgs {
+  plan: Pick<PlannedQuery, 'relation' | 'photo' | 'sizeSlugs' | 'wantsPhotos'>
+  headline?: string
+  images: readonly CatalogueItem[]
+  /** True when this turn is showing the closest catalogue match to a customer photo. */
+  photoMatch?: boolean
+}
+
+/**
+ * One descriptive line above product photos — never a bare "Sure".
+ */
+export function buildPhotoIntro(args: PhotoIntroArgs): string {
+  const { plan, images, photoMatch } = args
+  const n = images.length
+  if (n === 0) return PHOTO_INTRO_FALLBACK
+
+  if (photoMatch || plan.photo) {
+    const name = images[0]?.design || images[0]?.name || 'this design'
+    return `This looks like our ${name}. Would you like to see similar designs?`
+  }
+
+  if (plan.relation?.kind === 'other_design') {
+    const size = sizeLabel(plan.sizeSlugs)
+    if (size) return `Here are ${n} other designs in ${size} you might like:`
+    return `Here are ${n} other designs you might like:`
+  }
+
+  const headline = (args.headline ?? '').trim().replace(/:+\s*$/, '')
+  if (headline) {
+    return n === 1 ? `${headline}:` : `${headline} (${n}):`
+  }
+
+  const size = sizeLabel(plan.sizeSlugs)
+  if (size) return `Here are ${n} options in ${size}:`
+  return n === 1 ? 'Here is a product photo:' : `Here are ${n} product photos:`
+}
+
+function sizeLabel(slugs: readonly string[] | undefined): string | null {
+  if (!slugs || slugs.length === 0) return null
+  const labels: Record<string, string> = {
+    single: 'Single',
+    'king-single': 'King Single',
+    double: 'Double',
+    queen: 'Queen',
+    king: 'King',
+    'super-king': 'Super King',
+  }
+  return slugs.map((s) => labels[s] ?? s).join(' / ')
 }
 
 const URL_RE = /https?:\/\/[^\s)\]"'<>]+/gi
@@ -60,6 +126,8 @@ export function stripImagedProducts(text: string, items: readonly CatalogueItem[
     .replace(/([ \t]*[—–\-:|,][ \t]*)?(https?:\/\/[^\s)\]"'<>]+)/gi, (match, _sep: string, url: string) =>
       isImaged(url) ? '' : match,
     )
+    // Empty brackets left after a stripped "Name ($price)" or "Name ()" link.
+    .replace(/\(\s*\)/g, '')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')

@@ -122,13 +122,17 @@ async function fetchAudienceContactIds(
   return null;
 }
 
+function notOptedOut(contact: Contact): boolean {
+  return !contact.marketing_opt_out_at;
+}
+
 export async function resolveAudienceContacts(
   db: SupabaseClient,
   audience: AudienceConfig,
   resolveCsv: (rows: CsvAudienceRow[]) => Promise<Contact[]>,
 ): Promise<Contact[]> {
   const excluded = await fetchExcludedIds(db, audience);
-  const keep = (contact: Contact) => !excluded.has(contact.id);
+  const keep = (contact: Contact) => !excluded.has(contact.id) && notOptedOut(contact);
 
   if (audience.type === 'all') {
     return (await fetchAllContacts(db)).filter(keep);
@@ -142,7 +146,7 @@ export async function resolveAudienceContacts(
   if (!ids) return [];
   const wanted = [...ids].filter((id) => !excluded.has(id));
   if (wanted.length === 0) return [];
-  return fetchContactsByIds(db, wanted);
+  return (await fetchContactsByIds(db, wanted)).filter(notOptedOut);
 }
 
 export async function countAudience(
@@ -155,6 +159,8 @@ export async function countAudience(
       : null;
   }
 
+  const optedOut = await fetchOptedOutIds(db);
+
   if (audience.type === 'all') {
     const { count, error } = await db
       .from('contacts')
@@ -162,7 +168,12 @@ export async function countAudience(
     if (error) throw new Error(`Failed to count contacts: ${error.message}`);
     const total = count ?? 0;
     const excluded = await fetchExcludedIds(db, audience);
-    return Math.max(0, total - excluded.size);
+    let size = total;
+    for (const id of excluded) if (!optedOut.has(id)) size--;
+    size -= optedOut.size;
+    // Overlap between excluded tags and opted-out was double-counted above.
+    for (const id of excluded) if (optedOut.has(id)) size++;
+    return Math.max(0, size);
   }
 
   if (audience.type === 'custom_field' && !audience.customField?.value) {
@@ -173,6 +184,23 @@ export async function countAudience(
   if (!ids) return null;
   const excluded = await fetchExcludedIds(db, audience);
   let size = 0;
-  for (const id of ids) if (!excluded.has(id)) size++;
+  for (const id of ids) {
+    if (!excluded.has(id) && !optedOut.has(id)) size++;
+  }
   return size;
+}
+
+/** Contact ids that have opted out of promotional broadcasts. */
+async function fetchOptedOutIds(db: SupabaseClient): Promise<Set<string>> {
+  return withContext('opted-out contacts', async () => {
+    const rows = await fetchAllPages<{ id: string }>((from, to) =>
+      db
+        .from('contacts')
+        .select('id')
+        .not('marketing_opt_out_at', 'is', null)
+        .order('id')
+        .range(from, to),
+    );
+    return new Set(rows.map((row) => row.id));
+  });
 }

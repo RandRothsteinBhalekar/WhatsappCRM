@@ -28,17 +28,17 @@ export interface EnrichInboundMediaArgs {
 
 function photoFallback(caption: string): string {
   const trimmed = caption.trim()
+  // System hints sit in [System: …] so the query planner never treats them
+  // as the customer's words (they used to trip "sizes" / browse intents).
   if (trimmed) {
     return (
       `Customer sent a product photo. Caption: ${trimmed}. ` +
-      'Match the closest catalogue products from the caption and size hints; ' +
-      'ask for the product link or design name only if nothing fits.'
+      '[System: Vision could not describe this photo. Match the closest catalogue products from the caption only; ask for the product link or design name only if nothing fits.]'
     )
   }
   return (
-    'Customer sent a product photo but no visual description is available. ' +
-    'Ask for the product link or design name so I can check the catalogue. ' +
-    'Do not say you cannot see photos.'
+    'Customer sent a product photo. ' +
+    '[System: No visual description is available. Ask for the product link or design name so the catalogue can be checked. Do not say you cannot see photos.]'
   )
 }
 
@@ -119,6 +119,9 @@ export async function enrichInboundMediaText(
       }
 
       if (!described && !matchLine) {
+        console.warn(
+          `[ai enrich-inbound-media] vision produced no description (catalogue=${!!catalogue.snapshot}, caption=${existing ? 'yes' : 'no'})`,
+        )
         return photoFallback(existing)
       }
 

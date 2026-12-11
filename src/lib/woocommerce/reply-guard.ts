@@ -22,8 +22,12 @@ const PRODUCT_PATH_RE = /\/product\//i
 
 export type GuardedReply =
   | { action: 'send'; text: string; fallback?: boolean }
-  | { action: 'handoff'; reason: 'empty' | 'refusal' | 'duplicate' | 'truncated' }
-  | { action: 'retry'; reason: 'refusal' | 'duplicate' | 'truncated'; instruction: string }
+  | { action: 'handoff'; reason: 'empty' | 'refusal' | 'duplicate' | 'truncated' | 'placeholder' }
+  | {
+      action: 'retry'
+      reason: 'refusal' | 'duplicate' | 'truncated' | 'placeholder'
+      instruction: string
+    }
 
 export type GuardRetrieval = Pick<
   ProductRetrieval,
@@ -37,7 +41,17 @@ export const RETRY_INSTRUCTIONS = {
     'Correction: your previous draft repeated your last message word for word. Answer the customer\'s latest message specifically, using the Catalogue facts and product rows in this prompt.',
   truncated:
     'Correction: your previous draft stopped mid-sentence. Write the complete reply.',
+  placeholder:
+    'Correction: your previous draft contained a bracketed placeholder like [PRODUCT LINK] or [QUEEN 6-PIECE LINK]. Never invent placeholders. Rewrite using only exact permalink URLs from the Live product catalogue rows, or omit the link.',
 } as const
+
+/** Bracketed KB sample placeholders the model sometimes copies verbatim. */
+const PLACEHOLDER_RE =
+  /\[(?:PRODUCT|QUEEN|KING|DOUBLE|SINGLE|SUPER[\s-]?KING|RAJAI|DOHAR|MATCHING|NEW\s+SIZE|LINK|URL|CATALOGUE|CHECKOUT)[^\]]*\]/i
+
+export function hasPlaceholder(text: string): boolean {
+  return PLACEHOLDER_RE.test(text)
+}
 
 export function isInventoryRefusal(text: string): boolean {
   return CAPABILITY_REFUSAL_RE.test(text)
@@ -109,8 +123,13 @@ function normalizeForCompare(text: string): string {
   return text.toLowerCase().replace(/\s+/g, ' ').trim()
 }
 
-function isDuplicate(text: string, previous: string | null): boolean {
-  return !!previous && normalizeForCompare(text) === normalizeForCompare(previous)
+function isDuplicate(text: string, previous: string | null | readonly string[]): boolean {
+  if (!previous) return false
+  const normalized = normalizeForCompare(text)
+  if (typeof previous === 'string') {
+    return normalized === normalizeForCompare(previous)
+  }
+  return previous.some((p) => normalized === normalizeForCompare(p))
 }
 
 /**
@@ -132,11 +151,17 @@ export function guardProductReply(args: {
   text: string
   retrieval: GuardRetrieval
   previousAssistant: string | null
+  /** All earlier assistant messages in the context window (for duplicate checks). */
+  previousAssistants?: readonly string[]
   /** Product URLs already sent earlier in this conversation. */
   sharedUrls?: readonly string[]
   allowRetry: boolean
 }): GuardedReply {
-  const { retrieval, previousAssistant, allowRetry } = args
+  const { retrieval, allowRetry } = args
+  const prior =
+    args.previousAssistants && args.previousAssistants.length > 0
+      ? args.previousAssistants
+      : args.previousAssistant
   const text = (args.text ?? '').trim()
   if (!text) return { action: 'handoff', reason: 'empty' }
   if (looksCutOff(text)) {
@@ -144,10 +169,15 @@ export function guardProductReply(args: {
       ? { action: 'retry', reason: 'truncated', instruction: RETRY_INSTRUCTIONS.truncated }
       : { action: 'handoff', reason: 'truncated' }
   }
+  if (hasPlaceholder(text)) {
+    return allowRetry
+      ? { action: 'retry', reason: 'placeholder', instruction: RETRY_INSTRUCTIONS.placeholder }
+      : { action: 'handoff', reason: 'placeholder' }
+  }
 
   const fallback = (): GuardedReply => {
     const list = buildProductListReply(retrieval)
-    if (!list || isDuplicate(list, previousAssistant)) {
+    if (!list || isDuplicate(list, prior)) {
       return { action: 'handoff', reason: 'refusal' }
     }
     return { action: 'send', text: list, fallback: true }
@@ -166,7 +196,7 @@ export function guardProductReply(args: {
   )
   if (!stripped.text) return fallback()
 
-  if (isDuplicate(stripped.text, previousAssistant)) {
+  if (isDuplicate(stripped.text, prior)) {
     if (allowRetry) {
       return { action: 'retry', reason: 'duplicate', instruction: RETRY_INSTRUCTIONS.duplicate }
     }

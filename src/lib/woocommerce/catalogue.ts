@@ -44,6 +44,8 @@ export interface CatalogueItem {
   included?: string | null
   /** True for quilt covers and multi-piece sets (e.g. 5- and 7-piece) that include a quilt cover. */
   includesQuiltCover?: boolean
+  /** "100% Cotton" or "Cotton Feel" when category names say so. */
+  material?: string | null
 }
 
 export interface CatalogueSnapshot {
@@ -64,7 +66,7 @@ export interface CatalogueCredentials {
 const CACHE_TTL_MS = 10 * 60 * 1000
 const PAGE_SIZE = 100
 const MAX_PAGES = 20
-const PAGE_TIMEOUT_MS = 15_000
+const PAGE_TIMEOUT_MS = 25_000
 
 const ENTITIES: Record<string, string> = {
   '&amp;': '&',
@@ -126,6 +128,15 @@ export function normalizePermalink(url: string): string {
   }
 }
 
+/** Derive a short material label from WooCommerce category names. */
+export function materialFromCategories(names: string[] | undefined | null): string | null {
+  const joined = (names ?? []).join(' ')
+  if (/100\s*%?\s*cotton/i.test(joined)) return '100% Cotton'
+  if (/cotton[\s-]?feel|microfiber|microfibre/i.test(joined)) return 'Cotton Feel'
+  if (/\bcotton\b/i.test(joined)) return 'Cotton'
+  return null
+}
+
 export function toCatalogueItem(product: WooProduct): CatalogueItem {
   const name = cleanProductName(product.name)
   const parsed = parseProductName(name)
@@ -151,6 +162,7 @@ export function toCatalogueItem(product: WooProduct): CatalogueItem {
     blurb: product.blurb ?? null,
     included: product.included ?? null,
     includesQuiltCover: includesQuiltCoverFrom(product.included, parsed.type, parsed.pieces),
+    material: materialFromCategories(product.categoryNames),
   }
 }
 
@@ -194,13 +206,43 @@ async function fetchPage(creds: CatalogueCredentials, page: number) {
   })
 }
 
-async function fetchAllProducts(creds: CatalogueCredentials): Promise<WooProduct[]> {
-  const first = await fetchPage(creds, 1)
-  const total = Math.min(first.totalPages, MAX_PAGES)
-  const rest = await Promise.all(
-    Array.from({ length: Math.max(0, total - 1) }, (_, i) => fetchPage(creds, i + 2)),
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof Error && err.name === 'AbortError') ||
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      err.name === 'AbortError')
   )
-  return [first, ...rest].flatMap((p) => p.products)
+}
+
+/** One page with a couple of retries — store APIs occasionally stall past the page timeout. */
+async function fetchPageWithRetry(creds: CatalogueCredentials, page: number) {
+  let lastErr: unknown
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await fetchPage(creds, page)
+    } catch (err) {
+      lastErr = err
+      if (!isAbortError(err) || attempt === 3) throw err
+      await new Promise((r) => setTimeout(r, 800 * attempt))
+    }
+  }
+  throw lastErr
+}
+
+async function fetchAllProducts(creds: CatalogueCredentials): Promise<WooProduct[]> {
+  const first = await fetchPageWithRetry(creds, 1)
+  const total = Math.min(first.totalPages, MAX_PAGES)
+  // Sequential batches of a few pages keep the store from aborting under parallel load.
+  const pages: Awaited<ReturnType<typeof fetchPage>>[] = [first]
+  const remaining = Array.from({ length: Math.max(0, total - 1) }, (_, i) => i + 2)
+  const BATCH = 3
+  for (let i = 0; i < remaining.length; i += BATCH) {
+    const batch = remaining.slice(i, i + BATCH)
+    const part = await Promise.all(batch.map((p) => fetchPageWithRetry(creds, p)))
+    pages.push(...part)
+  }
+  return pages.flatMap((p) => p.products)
 }
 
 interface CacheEntry {

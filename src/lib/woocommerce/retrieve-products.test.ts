@@ -139,7 +139,7 @@ describe('formatCatalogueExcerpt', () => {
     expect(line).toContain('$89.00 AUD')
     expect(line).toContain('In stock')
     expect(line).toContain('https://shop.example/product/')
-    expect(line).toContain(`Image: ${snap.items[0].imageUrl}`)
+    expect(line).toContain(`Image URL (use [[IMAGE:${snap.items[0].id}]] to send): yes`)
   })
 
   it('omits Image when imageUrl is missing', () => {

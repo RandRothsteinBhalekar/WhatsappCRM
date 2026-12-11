@@ -16,6 +16,18 @@ describe('buildSystemPrompt', () => {
     expect(prompt).toContain('cannot share product links')
     expect(prompt).toContain('Heritage Motif')
     expect(prompt).toContain(HANDOFF_SENTINEL)
+    expect(prompt).toContain('ONE short intro line')
+    expect(prompt).toContain('Never output bracketed placeholders')
+  })
+
+  it('treats knowledge base samples as tone guidance only', () => {
+    const prompt = buildSystemPrompt({
+      userPrompt: null,
+      mode: 'auto_reply',
+      knowledge: ['Sample: Queen 6-piece is $120. [QUEEN 6-PIECE LINK]'],
+    })
+    expect(prompt).toContain('TONE GUIDANCE ONLY')
+    expect(prompt).toContain('Sample: Queen 6-piece is $120')
   })
 
   it('hands off a product ask when the catalogue is empty', () => {

@@ -1,14 +1,14 @@
 import { supabaseAdmin } from './admin-client'
 import { loadAiConfig } from './config'
-import { buildConversationContext } from './context'
+import { buildConversationContext, loadSentPhotoUrls } from './context'
 import { composeGroundedReply } from './compose-reply'
-import { parseImageProductIds, parseWaitlistProductIds } from './defaults'
-import { buildHandoffSummary } from './handoff'
 import {
-  PHOTO_INTRO_FALLBACK,
-  productImageCaption,
-  stripImagedProducts,
-} from './product-images'
+  ConversationQueueTimeoutError,
+  runExclusive,
+} from './conversation-queue'
+import { finalizeOutbound } from './finalize-reply'
+import { buildHandoffSummary } from './handoff'
+import { handoffCustomerMessage } from './handoff-message'
 import { logAiUsage } from './usage'
 import {
   engineSendMedia,
@@ -18,7 +18,7 @@ import {
 import { sendTypingIndicator } from '@/lib/whatsapp/meta-api'
 import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
 import { enrollStockWaitlist } from '@/lib/woocommerce/waitlist'
-import type { CatalogueItem } from '@/lib/woocommerce/catalogue'
+import { previousAssistantMessage, productUrlsInMessages } from './query'
 
 interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -119,12 +119,6 @@ export async function dispatchInboundToAiReply(
       return
     }
 
-    const messages = await buildConversationContext(db, conversationId)
-    if (messages.length === 0) {
-      console.info(`[ai auto-reply] skip conv=${conversationId}: empty context`)
-      return
-    }
-
     // Account-wide throttle on the shared BYO key. The per-conversation
     // cap bounds one thread; this bounds a burst across many threads (a
     // marketing blast landing 200 replies at once) so we never run the
@@ -141,200 +135,214 @@ export async function dispatchInboundToAiReply(
       return
     }
 
-    // Every gate has passed — we're committed to attempting a reply, so
-    // show the customer "typing…" (and mark their message read) while the
-    // retrieval + LLM round trips run. Meta clears the indicator after
-    // 25 s or when our reply lands, whichever is first, so there's
-    // nothing to undo on the handoff / no-text path. Strictly
-    // best-effort: a failed indicator must never cost us the reply.
-    if (inboundMessageId) {
-      await showTypingIndicator(db, accountId, inboundMessageId)
-    }
-
-    // Knowledge base + live catalogue → LLM → guard (one corrective retry).
-    const composed = await composeGroundedReply({
-      db,
-      accountId,
-      config,
-      messages,
-      mode: 'auto_reply',
-      contactId,
-    })
-
-    // Record token spend on the account's BYO key. Fire-and-forget so it
-    // never adds latency to the customer-facing send: `logAiUsage`
-    // swallows its own errors, so the floating promise can't reject.
-    // Logged regardless of handoff — the provider call happened either
-    // way.
-    for (const usage of composed.usages) {
-      void logAiUsage(db, {
-        accountId,
-        conversationId,
-        mode: 'auto_reply',
-        provider: config.provider,
-        model: config.model,
-        usage,
-      })
-    }
-
-    const parsedWaitlist = parseWaitlistProductIds(composed.text)
-    for (const productId of parsedWaitlist.productIds) {
-      const item = composed.retrieval.items.find((i) => i.id === productId)
-      try {
-        await enrollStockWaitlist({
-          db,
-          accountId,
-          contactId,
-          conversationId,
-          productId,
-          items: composed.retrieval.items,
-          productName: item?.name,
-          permalink: item?.permalink,
-        })
-      } catch (err) {
-        // Never block the customer-facing reply on a waitlist write failure.
-        console.error('[ai auto-reply] waitlist enroll failed:', err)
+    // Serialize per conversation so a fast follow-up waits until this
+    // turn's text + photos are in the DB (avoids re-sending the same images).
+    await runExclusive(conversationId, async () => {
+      const messages = await buildConversationContext(db, conversationId)
+      if (messages.length === 0) {
+        console.info(`[ai auto-reply] skip conv=${conversationId}: empty context`)
+        return
       }
-    }
-    const parsedImages = parseImageProductIds(parsedWaitlist.text)
-    // Products sent as photos: each photo carries its own caption and link.
-    const imaged: { item: CatalogueItem; imageUrl: string }[] = []
-    for (const productId of parsedImages.productIds) {
-      const item = composed.retrieval.items.find((i) => i.id === productId)
-      if (item?.imageUrl) imaged.push({ item, imageUrl: item.imageUrl })
-    }
-    let text = parsedImages.text
-    if (!text && parsedWaitlist.productIds.length > 0) {
-      text =
-        "Thanks! We'll notify you when that item is back in stock. 😊"
-    }
-    if (!text && parsedImages.productIds.length > 0) {
-      text = PHOTO_INTRO_FALLBACK
-    }
-    // The photos carry their own caption and link, so the text above keeps
-    // only the intro.
-    text = stripImagedProducts(
-      text,
-      imaged.map((entry) => entry.item),
-    )
-    if (composed.handoff || !text) {
-      // The model can't (or shouldn't) answer — stop auto-replying on
-      // this thread and hand it to a human. We (a) pause the bot here
-      // (sticky until re-enabled), (b) route the conversation to the
-      // configured handoff agent — null leaves it in the shared queue —
-      // and (c) leave a short internal note so whoever picks it up has
-      // context. Assigning fires the `on_conversation_assigned` trigger,
-      // which notifies the agent.
-      const summary = buildHandoffSummary({
+
+      // Show "typing…" only once we know there is context to answer.
+      // Meta clears the indicator after 25 s or when our reply lands.
+      if (inboundMessageId) {
+        await showTypingIndicator(db, accountId, inboundMessageId)
+      }
+
+      // Knowledge base + live catalogue → LLM → guard (one corrective retry).
+      const composed = await composeGroundedReply({
+        db,
+        accountId,
+        config,
         messages,
-        replyCount: conv.ai_reply_count ?? 0,
-      })
-      const update: Record<string, unknown> = {
-        ai_autoreply_disabled: true,
-        ai_handoff_summary: summary,
-      }
-      // Only set the assignee when a target is configured AND the thread
-      // isn't already owned — never stomp an existing human assignment.
-      if (config.handoffAgentId && !conv.assigned_agent_id) {
-        update.assigned_agent_id = config.handoffAgentId
-      }
-      await db.from('conversations').update(update).eq('id', conversationId)
-      // Log the reason too: the bot is paused until a human clicks Resume AI,
-      // so the pause must be diagnosable from the server log alone.
-      const reason = composed.handoffReason ?? (composed.handoff ? 'unknown' : 'no_text')
-      console.info(
-        `[ai auto-reply] handoff conv=${conversationId}: paused auto-reply reason=${reason} outcome=${composed.outcome}`,
-      )
-      return
-    }
-
-    if (
-      inboundMessageId &&
-      (await hasNewerInbound(db, conversationId, inboundMessageId))
-    ) {
-      console.info(`[ai auto-reply] skip conv=${conversationId}: newer inbound arrived`)
-      return
-    }
-
-    // Atomically claim a reply slot: the cap check + increment happen in
-    // one UPDATE, so concurrent inbounds can never overshoot the cap. If
-    // another inbound just took the last slot, `claimed` is false and we
-    // skip the send. (We consume a slot slightly before the send lands —
-    // fail-safe: under-reply rather than over-reply.)
-    const { data: claimed, error: claimErr } = await db.rpc(
-      'claim_ai_reply_slot',
-      {
-        conversation_id: conversationId,
-        max_replies: config.autoReplyMaxPerConversation,
-      },
-    )
-    if (claimErr) {
-      // A real error here (vs. losing the cap race) is almost always a
-      // deploy issue — e.g. `claim_ai_reply_slot` not EXECUTE-able by the
-      // service role, or the migration not applied. Log it loudly: a
-      // silent return makes "auto-reply never fires" undiagnosable.
-      console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
-      return
-    }
-    if (claimed !== true) {
-      console.info(`[ai auto-reply] skip conv=${conversationId}: reply slot cap claimed`)
-      return
-    }
-
-    try {
-      await engineSendText({
-        accountId,
-        userId: configOwnerUserId,
-        conversationId,
+        mode: 'auto_reply',
         contactId,
-        text,
-        aiGenerated: true,
       })
-      for (const { item, imageUrl } of imaged) {
-        const caption = productImageCaption(item)
+
+      // Record token spend on the account's BYO key. Fire-and-forget so it
+      // never adds latency to the customer-facing send: `logAiUsage`
+      // swallows its own errors, so the floating promise can't reject.
+      // Logged regardless of handoff — the provider call happened either
+      // way.
+      for (const usage of composed.usages) {
+        void logAiUsage(db, {
+          accountId,
+          conversationId,
+          mode: 'auto_reply',
+          provider: config.provider,
+          model: config.model,
+          usage,
+        })
+      }
+
+      const sentPhotoUrls = await loadSentPhotoUrls(db, conversationId)
+      const finalized = finalizeOutbound({
+        text: composed.text,
+        retrieval: composed.retrieval,
+        shownUrls: productUrlsInMessages(messages),
+        sentPhotoUrls,
+        previousBotText: previousAssistantMessage(messages),
+      })
+      for (const productId of finalized.waitlistIds) {
+        const item = composed.retrieval.items.find((i) => i.id === productId)
         try {
-          await engineSendMedia({
+          await enrollStockWaitlist({
+            db,
             accountId,
-            userId: configOwnerUserId,
-            conversationId,
             contactId,
-            kind: 'image',
-            link: imageUrl,
-            caption,
-            aiGenerated: true,
+            conversationId,
+            productId,
+            items: composed.retrieval.items,
+            productName: item?.name,
+            permalink: item?.permalink,
           })
-        } catch (mediaErr) {
-          // The photo did not go out. Send its caption as text so the link
-          // still reaches the customer, and keep going so one bad image does
-          // not block the rest.
-          console.error('[ai auto-reply] product image send failed; sending caption as text:', mediaErr)
+        } catch (err) {
+          // Never block the customer-facing reply on a waitlist write failure.
+          console.error('[ai auto-reply] waitlist enroll failed:', err)
+        }
+      }
+      const text = finalized.text
+      const imaged = finalized.images
+      if (composed.handoff || !text) {
+        // The model can't (or shouldn't) answer — stop auto-replying on
+        // this thread and hand it to a human. We (a) pause the bot here
+        // (sticky until re-enabled), (b) route the conversation to the
+        // configured handoff agent — null leaves it in the shared inbox —
+        // and (c) leave a short internal note so whoever picks it up has
+        // context. Assigning fires the `on_conversation_assigned` trigger,
+        // which notifies the agent.
+        const summary = buildHandoffSummary({
+          messages,
+          replyCount: conv.ai_reply_count ?? 0,
+        })
+        const update: Record<string, unknown> = {
+          ai_autoreply_disabled: true,
+          ai_handoff_summary: summary,
+        }
+        // Only set the assignee when a target is configured AND the thread
+        // isn't already owned — never stomp an existing human assignment.
+        if (config.handoffAgentId && !conv.assigned_agent_id) {
+          update.assigned_agent_id = config.handoffAgentId
+        }
+        await db.from('conversations').update(update).eq('id', conversationId)
+        // Log the reason too: the bot is paused until a human clicks Resume AI,
+        // so the pause must be diagnosable from the server log alone.
+        const reason = composed.handoffReason ?? (composed.handoff ? 'unknown' : 'no_text')
+        console.info(
+          `[ai auto-reply] handoff conv=${conversationId}: paused auto-reply reason=${reason} outcome=${composed.outcome}`,
+        )
+        // Confirm to the customer after the pause lands — never claim a transfer
+        // before the update succeeds. Worded by reason (human / complaint / other).
+        const confirm = handoffCustomerMessage(reason, messages)
+        if (confirm) {
           try {
             await engineSendText({
               accountId,
               userId: configOwnerUserId,
               conversationId,
               contactId,
-              text: caption,
+              text: confirm,
               aiGenerated: true,
             })
-          } catch (captionErr) {
-            console.error('[ai auto-reply] caption text fallback failed:', captionErr)
+          } catch (err) {
+            console.error('[ai auto-reply] handoff confirmation send failed:', err)
           }
         }
+        return
       }
-    } catch (sendErr) {
-      // The slot was claimed before the send. A Meta auth failure used to
-      // leave the count incremented with no bubble, and after the cap the
-      // banner still said "replying automatically" while every later
-      // inbound was skipped. Give the slot back so a fixed token can reply.
-      console.error('[ai auto-reply] Meta send failed:', sendErr)
+
+      if (
+        inboundMessageId &&
+        (await hasNewerInbound(db, conversationId, inboundMessageId))
+      ) {
+        console.info(`[ai auto-reply] skip conv=${conversationId}: newer inbound arrived`)
+        return
+      }
+
+      // Atomically claim a reply slot: the cap check + increment happen in
+      // one UPDATE, so concurrent inbounds can never overshoot the cap. If
+      // another inbound just took the last slot, `claimed` is false and we
+      // skip the send. (We consume a slot slightly before the send lands —
+      // fail-safe: under-reply rather than over-reply.)
+      const { data: claimed, error: claimErr } = await db.rpc(
+        'claim_ai_reply_slot',
+        {
+          conversation_id: conversationId,
+          max_replies: config.autoReplyMaxPerConversation,
+        },
+      )
+      if (claimErr) {
+        // A real error here (vs. losing the cap race) is almost always a
+        // deploy issue — e.g. `claim_ai_reply_slot` not EXECUTE-able by the
+        // service role, or the migration not applied. Log it loudly: a
+        // silent return makes "auto-reply never fires" undiagnosable.
+        console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
+        return
+      }
+      if (claimed !== true) {
+        console.info(`[ai auto-reply] skip conv=${conversationId}: reply slot cap claimed`)
+        return
+      }
+
       try {
-        await releaseClaimedReplySlot(db, conversationId)
-      } catch (releaseErr) {
-        console.error('[ai auto-reply] failed to roll back reply slot:', releaseErr)
+        await engineSendText({
+          accountId,
+          userId: configOwnerUserId,
+          conversationId,
+          contactId,
+          text,
+          aiGenerated: true,
+        })
+        for (const { imageUrl, caption } of imaged) {
+          try {
+            await engineSendMedia({
+              accountId,
+              userId: configOwnerUserId,
+              conversationId,
+              contactId,
+              kind: 'image',
+              link: imageUrl,
+              caption,
+              aiGenerated: true,
+            })
+          } catch (mediaErr) {
+            // The photo did not go out. Send its caption as text so the link
+            // still reaches the customer, and keep going so one bad image does
+            // not block the rest.
+            console.error('[ai auto-reply] product image send failed; sending caption as text:', mediaErr)
+            try {
+              await engineSendText({
+                accountId,
+                userId: configOwnerUserId,
+                conversationId,
+                contactId,
+                text: caption,
+                aiGenerated: true,
+              })
+            } catch (captionErr) {
+              console.error('[ai auto-reply] caption text fallback failed:', captionErr)
+            }
+          }
+        }
+      } catch (sendErr) {
+        // The slot was claimed before the send. A Meta auth failure used to
+        // leave the count incremented with no bubble, and after the cap the
+        // banner still said "replying automatically" while every later
+        // inbound was skipped. Give the slot back so a fixed token can reply.
+        console.error('[ai auto-reply] Meta send failed:', sendErr)
+        try {
+          await releaseClaimedReplySlot(db, conversationId)
+        } catch (releaseErr) {
+          console.error('[ai auto-reply] failed to roll back reply slot:', releaseErr)
+        }
       }
-    }
+    })
   } catch (err) {
+    if (err instanceof ConversationQueueTimeoutError) {
+      console.warn(`[ai auto-reply] ${err.message}`)
+      return
+    }
     console.error('[ai auto-reply] dispatch failed:', err)
   }
 }

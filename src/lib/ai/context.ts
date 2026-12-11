@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@/lib/db/supabase-types'
+import { productUrls } from '@/lib/woocommerce/reply-guard'
 import type { ChatMessage } from './types'
 import { formatQuoteLine } from '@/lib/woocommerce/photo-match-line'
 import { aiContextMessageLimit } from './defaults'
@@ -122,4 +123,41 @@ function cleanQuote(text: string | null | undefined): string | null {
   return collapsed.length <= QUOTE_MAX_CHARS
     ? collapsed
     : `${collapsed.slice(0, QUOTE_MAX_CHARS - 1).trimEnd()}…`
+}
+
+/**
+ * Permalinks already sent as product photos (image captions) in this chat.
+ * Used so finalize never re-sends the same picture.
+ */
+export async function loadSentPhotoUrls(
+  db: SupabaseClient,
+  conversationId: string,
+): Promise<string[]> {
+  try {
+    const { data, error } = await db
+      .from('messages')
+      .select('content_text')
+      .eq('conversation_id', conversationId)
+      .eq('sender_type', 'bot')
+      .eq('content_type', 'image')
+      .order('created_at', { ascending: false })
+      .limit(80)
+    if (error) {
+      console.warn('[ai context] loadSentPhotoUrls failed:', error)
+      return []
+    }
+    const urls: string[] = []
+    const seen = new Set<string>()
+    for (const row of (data ?? []) as { content_text: string | null }[]) {
+      for (const url of productUrls(row.content_text ?? '')) {
+        if (seen.has(url)) continue
+        seen.add(url)
+        urls.push(url)
+      }
+    }
+    return urls
+  } catch (err) {
+    console.warn('[ai context] loadSentPhotoUrls failed:', err)
+    return []
+  }
 }

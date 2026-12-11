@@ -131,6 +131,7 @@ export function mapRestProduct(raw: RestProductRaw): WooProduct | null {
     imageUrl: galleryUrlsFrom(raw.images)[0] ?? null,
     imageUrls: galleryUrlsFrom(raw.images),
     sku: raw.sku?.trim() || null,
+    categoryNames: categories,
   }
 }
 

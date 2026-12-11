@@ -24,7 +24,10 @@ const h = vi.hoisted(() => ({
 }))
 
 vi.mock('./config', () => ({ loadAiConfig: h.loadAiConfig }))
-vi.mock('./context', () => ({ buildConversationContext: h.buildConversationContext }))
+vi.mock('./context', () => ({
+  buildConversationContext: h.buildConversationContext,
+  loadSentPhotoUrls: vi.fn().mockResolvedValue([]),
+}))
 vi.mock('./knowledge', () => ({ retrieveKnowledge: h.retrieveKnowledge }))
 vi.mock('@/lib/woocommerce/retrieve-products', async (orig) => ({
   ...(await orig<typeof import('@/lib/woocommerce/retrieve-products')>()),
@@ -382,7 +385,11 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
       handoff: false,
     })
     await dispatchInboundToAiReply(ARGS)
-    expect(h.engineSendText).not.toHaveBeenCalled()
+    // Confirmation only — no product reply.
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringMatching(/team|someone/i) }),
+    )
     expect(h.state.updatePayload).toEqual(
       expect.objectContaining({ ai_autoreply_disabled: true }),
     )
@@ -542,11 +549,47 @@ describe('dispatchInboundToAiReply — typing indicator (#527)', () => {
   })
 })
 
+describe('dispatchInboundToAiReply — serialization', () => {
+  it('waits for the first turn to finish before the second reads context', async () => {
+    const order: string[] = []
+    let releaseCompose!: () => void
+    const hold = new Promise<void>((r) => {
+      releaseCompose = r
+    })
+    h.generateReply.mockImplementation(async () => {
+      order.push('compose-start')
+      await hold
+      order.push('compose-end')
+      return { text: 'Hello', handoff: false }
+    })
+    h.engineSendText.mockImplementation(async () => {
+      order.push('send')
+    })
+
+    const first = dispatchInboundToAiReply({ ...ARGS, inboundMessageId: 'wamid.a' })
+    // Let the first turn reach compose.
+    await vi.waitFor(() => expect(order).toContain('compose-start'))
+    const second = dispatchInboundToAiReply({ ...ARGS, inboundMessageId: 'wamid.b' })
+    // Second must not compose until first finishes.
+    await new Promise((r) => setTimeout(r, 20))
+    expect(order.filter((x) => x === 'compose-start')).toHaveLength(1)
+    releaseCompose()
+    await Promise.all([first, second])
+    expect(order.filter((x) => x === 'compose-start')).toHaveLength(2)
+    expect(order.indexOf('send')).toBeLessThan(
+      order.lastIndexOf('compose-start'),
+    )
+  })
+})
+
 describe('dispatchInboundToAiReply — handoff', () => {
-  it('disables auto-reply, writes a summary, and does not send on handoff', async () => {
+  it('disables auto-reply, writes a summary, and confirms handoff to the customer', async () => {
     h.generateReply.mockResolvedValue({ text: '', handoff: true })
     await dispatchInboundToAiReply(ARGS)
-    expect(h.engineSendText).not.toHaveBeenCalled()
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringMatching(/team|someone/i) }),
+    )
     expect(h.state.rpcCalls).toHaveLength(0)
     expect(h.state.updatePayload).toMatchObject({ ai_autoreply_disabled: true })
     expect(h.state.updatePayload?.ai_handoff_summary).toContain(
