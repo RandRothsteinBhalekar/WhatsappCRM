@@ -15,7 +15,7 @@
 // away from the very page they need.
 // ============================================================
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
@@ -35,7 +35,17 @@ import { CheckCircle, KeyRound, Loader2, MailX } from "lucide-react";
 
 type Status = "checking" | "ready" | "expired" | "done";
 
+// `useSearchParams` needs a Suspense boundary for static prerendering (same
+// pattern as /login and /signup), or `next build` fails on this page.
 export default function ResetPasswordPage() {
+  return (
+    <Suspense fallback={null}>
+      <ResetPasswordPageInner />
+    </Suspense>
+  );
+}
+
+function ResetPasswordPageInner() {
   const t = useTranslations("ResetPasswordPage");
   const supabase = createClient();
   const searchParams = useSearchParams();

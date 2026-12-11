@@ -27,10 +27,29 @@ export const COLOR_FAMILIES: Record<string, string[]> = {
   beige: ['beige', 'sand', 'dune', 'taupe', 'greige', 'mushroom', 'oat', 'linen', 'nude'],
   purple: ['purple', 'violet', 'lilac', 'mulberry', 'nightshade', 'lavender', 'plum', 'mauve', 'orchid'],
   yellow: ['yellow', 'gold', 'golden', 'ochre', 'marigold', 'mustard', 'harvest', 'saffron', 'honey', 'lemon'],
-  red: ['red', 'merlot', 'crimson', 'burgundy', 'maroon', 'wine', 'ruby', 'rust'],
+  // Terracotta Glow is a burgundy ground in the photos, so it also sits in red.
+  red: ['red', 'merlot', 'crimson', 'burgundy', 'maroon', 'wine', 'ruby', 'rust', 'terracotta'],
   black: ['black', 'noir', 'charcoal', 'ebony', 'onyx'],
   brown: ['brown', 'mocha', 'chocolate', 'coffee', 'walnut', 'cocoa', 'chestnut'],
   multi: ['pastels', 'multi', 'multicolour', 'multicolor', 'rainbow'],
+}
+
+/** Adjacent colour families for "same pattern, similar colour" suggestions. */
+export const NEAR_COLOR_FAMILIES: Record<string, string[]> = {
+  green: ['teal', 'grey', 'beige'],
+  teal: ['blue', 'green', 'grey'],
+  blue: ['teal', 'grey', 'purple'],
+  red: ['orange', 'pink', 'purple', 'brown'],
+  orange: ['red', 'yellow', 'brown', 'beige'],
+  pink: ['red', 'purple', 'beige', 'white'],
+  purple: ['pink', 'blue', 'red'],
+  yellow: ['orange', 'beige', 'white'],
+  grey: ['beige', 'white', 'blue', 'green', 'black'],
+  beige: ['white', 'grey', 'brown', 'yellow'],
+  white: ['beige', 'grey'],
+  brown: ['beige', 'orange', 'red', 'grey'],
+  black: ['grey', 'blue'],
+  multi: ['pink', 'orange', 'green', 'blue'],
 }
 
 /** Display label used in prompt facts ("orange tones"). */

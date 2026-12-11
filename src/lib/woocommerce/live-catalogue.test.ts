@@ -13,7 +13,9 @@ const live = process.env.WOO_LIVE_TEST === '1'
 describe.skipIf(!live)('live Bajaj catalogue snapshot', () => {
   let snap: CatalogueSnapshot
   const select = (turns: string[]) =>
-    selectFromCatalogue(snap.items, planConversation(turns, { designs: snap.designs }))
+    selectFromCatalogue(snap.items, planConversation(turns, { designs: snap.designs }), {
+      customerTurns: turns,
+    })
 
   beforeAll(async () => {
     snap = await loadCatalogue({ storeUrl: STORE, consumerKey: null, consumerSecret: null })
@@ -64,5 +66,88 @@ describe.skipIf(!live)('live Bajaj catalogue snapshot', () => {
 
   it('every permalink is recognised as known', () => {
     expect(snap.items.every((i) => snap.isKnownPermalink(i.permalink))).toBe(true)
+  })
+
+  it('matches the Autumn Petals photo to the Queen set, not the Double substitutes', () => {
+    const autumn = snap.items.find((item) =>
+      item.permalink.includes('autumn-petals-cotton-bedsheet-set'),
+    )
+    expect(autumn).toMatchObject({ id: 1452, sizeSlug: 'queen', pieces: 5 })
+    expect(autumn?.blurb ?? '').toMatch(/orange/i)
+
+    const res = select([
+      'Customer sent a product photo. Caption: Can I get this pattern and color bed sheets\n\n' +
+        '[Photo looks like: This is a 5-piece cotton 3D bedding set featuring a cream base with a dense floral pattern in shades of orange, red, and yellow, shown styled on a double-sized bed.]',
+    ])
+    expect(res.items.some((item) => item.permalink.includes('autumn-petals-cotton-bedsheet-set'))).toBe(
+      true,
+    )
+    expect(
+      res.items.some((item) => item.permalink.includes('pastel-meadow-spritz-4-piece-set-blossom-green')),
+    ).toBe(false)
+    expect(
+      res.items.some((item) => item.permalink.includes('coquette-rose-spritz-4-piece-set-olive-blush')),
+    ).toBe(false)
+  })
+
+  it('matches the terracotta botanical quilt photo to Herbarium Bloom Terracotta Glow', () => {
+    const herbarium = snap.items.find((item) =>
+      item.permalink.includes('herbarium-bloom-3-piece-quilt-cover-set-terracotta-glow'),
+    )
+    expect(herbarium).toMatchObject({ id: 2852, sizeSlug: 'king', pieces: 3, type: 'quilt_cover' })
+    expect(herbarium?.colorFamilies ?? []).toEqual(expect.arrayContaining(['orange', 'red']))
+
+    expect(herbarium?.blurb ?? '').toMatch(/damask/i)
+
+    const res = select([
+      'Customer sent a product photo. Caption: Can I get this quilt covers\n\n' +
+        '[Photo looks like: A maroon quilt cover and matching pillowcases feature a white, symmetrical tree-like botanical pattern.]',
+    ])
+    expect(res.items[0]?.permalink).toContain(
+      'herbarium-bloom-3-piece-quilt-cover-set-terracotta-glow',
+    )
+  })
+
+  it('matches a King Herbarium screenshot after an earlier queen request', () => {
+    const res = select([
+      'PP of bet sheets of queen size',
+      '3 piece',
+      'Customer sent a product photo. Caption: Can I get this quilt covers\n\n' +
+        '[Photo looks like: 100% Cotton King Quilt Cover / Herbarium Bloom 3-Piece Quilt Cover Set. Deep maroon ground with a white botanical print.]',
+    ])
+    expect(res.items[0]?.permalink).toContain(
+      'herbarium-bloom-3-piece-quilt-cover-set-terracotta-glow',
+    )
+    expect(res.items.some((item) => item.permalink.includes('coquette-rose'))).toBe(false)
+  })
+
+  it('matches the grey-green damask photo to Heritage Motif Sage Green in both legacy and structured formats', () => {
+    const priorTurns = [
+      'PP of bet sheets of queen size',
+      '3 piece',
+      'Customer sent a product photo. Caption: Can I get this quilt covers\n\n' +
+        '[Photo looks like: 100% Cotton King Quilt Cover / Warakana: This quilt cover features a maroon ground with a white floral block print pattern.]',
+      'Customer sent a product photo. Caption: Do you have bed sheets in this color?\n\n' +
+        '[Photo looks like: This bedding textile features a geometric pattern of Greek key borders and concentric circle medallions on a rust-orange ground.]',
+    ]
+
+    for (const damaskTurn of [
+      'Customer sent a product photo. Caption: In this pattern do you have bed sheets\n\n' +
+        '[Photo looks like: This bedding textile features a classic white damask pattern on a solid grey-green ground. No product title, heading, or size information is visible in the image.]',
+      'Customer sent a product photo. Caption: In this pattern do you have bed sheets\n\n' +
+        '[Photo looks like: Type: bedsheet set; Colour: grey-green; Pattern: white damask]',
+    ]) {
+      const res = select([...priorTurns, damaskTurn])
+      expect(res.match).toBe('exact')
+      expect(res.items[0]?.permalink).toContain('heritage-motif-7-piece-set-sage-green')
+      const facts = res.facts.join('\n')
+      expect(facts).toMatch(/Closest match \(same colour and pattern\)/i)
+      expect(facts).toMatch(/Same colour, other patterns|Same pattern, similar colours/i)
+    }
+  })
+
+  it('tags most live catalogue items with at least one pattern family', () => {
+    const tagged = snap.items.filter((i) => (i.patterns?.length ?? 0) > 0).length
+    expect(tagged / snap.items.length).toBeGreaterThan(0.7)
   })
 })

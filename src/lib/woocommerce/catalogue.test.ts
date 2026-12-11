@@ -60,6 +60,7 @@ describe('colorFamiliesOf', () => {
     expect(colorFamiliesOf('Olive Blush')).toEqual(expect.arrayContaining(['pink', 'green']))
     expect(colorFamiliesOf('Olive Blush')).not.toContain('orange')
     expect(colorFamiliesOf('Skyline Slate')).toEqual(['grey'])
+    expect(colorFamiliesOf('Terracotta Glow')).toEqual(expect.arrayContaining(['orange', 'red']))
   })
 })
 

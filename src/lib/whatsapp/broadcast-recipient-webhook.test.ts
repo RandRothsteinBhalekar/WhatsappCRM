@@ -12,57 +12,114 @@ interface FakeRow {
   status: string;
   sent_at: string | null;
   whatsapp_message_id?: string;
+  broadcast_id?: string | null;
 }
 
-function makeDb(rows: FakeRow[], options: { failUpdate?: boolean } = {}) {
+interface FakeBroadcast {
+  id: string;
+  account_id: string;
+}
+
+/**
+ * Strict fake of the local query builder. Like the real one it rejects the
+ * `!inner` joins and dotted column names that Postgres-via-builder cannot run,
+ * so a query that only works against a fake that happens to accept it fails here.
+ */
+function assertPlainSelect(columns: string) {
+  if (/[!()]/.test(columns) || /\w\.\w/.test(columns)) {
+    throw new Error(`Invalid identifier in select: ${columns}`);
+  }
+}
+function assertPlainColumn(column: string) {
+  if (column.includes('.') || column.includes('!')) {
+    throw new Error(`Invalid identifier: ${column}`);
+  }
+}
+
+function makeDb(
+  rows: FakeRow[],
+  options: { failUpdate?: boolean; broadcasts?: FakeBroadcast[] } = {}
+) {
   const updates: { filters: Record<string, unknown>; allowed: string[]; patch: Record<string, unknown> }[] = [];
-  const latestQuery: Record<string, unknown> = {};
-  const db = {
-    from(table: string) {
-      expect(table).toBe('broadcast_recipients');
-      return {
-        select: (columns: string) => {
-          latestQuery.columns = columns;
-          const chain = {
-            eq: (column: string, value: unknown) => {
-              latestQuery[column] = value;
-              return chain;
-            },
-            order: (column: string, opts: { ascending: boolean }) => {
-              latestQuery.order = [column, opts.ascending];
-              return chain;
-            },
-            limit: (n: number) =>
-              Promise.resolve({ data: rows.slice(0, n), error: null }),
-          };
+  const recipientQuery: Record<string, unknown> = {};
+  const broadcastQuery: Record<string, unknown> = {};
+  const broadcasts = options.broadcasts ?? [{ id: 'b-1', account_id: 'acc-1' }];
+
+  const broadcastsTable = {
+    select: (columns: string) => {
+      assertPlainSelect(columns);
+      const filters: Record<string, unknown> = {};
+      const chain = {
+        eq: (column: string, value: unknown) => {
+          assertPlainColumn(column);
+          filters[column] = value;
+          broadcastQuery[column] = value;
           return chain;
         },
-        update: (patch: Record<string, unknown>) => ({
-          eq: (column: string, value: unknown) => ({
-            in: (_status: string, allowed: string[]) => ({
-              select: () => {
-                updates.push({ filters: { [column]: value }, allowed, patch });
-                if (options.failUpdate) {
-                  return Promise.resolve({ data: null, error: { message: 'boom' } });
-                }
-                const matched = rows.filter(
-                  (r) =>
-                    (column === 'id' ? r.id : r.whatsapp_message_id) === value &&
-                    allowed.includes(r.status)
-                );
-                for (const r of matched) r.status = String(patch.status);
-                return Promise.resolve({
-                  data: matched.map((r) => ({ id: r.id })),
-                  error: null,
-                });
-              },
-            }),
-          }),
-        }),
+        in: (column: string, values: unknown[]) => {
+          assertPlainColumn(column);
+          broadcastQuery[`${column} in`] = values;
+          const data = broadcasts
+            .filter((b) => b.account_id === filters.account_id && values.includes(b.id))
+            .map((b) => ({ id: b.id }));
+          return Promise.resolve({ data, error: null });
+        },
       };
+      return chain;
+    },
+  };
+
+  const recipientsTable = {
+    select: (columns: string) => {
+      assertPlainSelect(columns);
+      recipientQuery.columns = columns;
+      const chain = {
+        eq: (column: string, value: unknown) => {
+          assertPlainColumn(column);
+          recipientQuery[column] = value;
+          return chain;
+        },
+        order: (column: string, opts: { ascending: boolean }) => {
+          assertPlainColumn(column);
+          recipientQuery.order = [column, opts.ascending];
+          return chain;
+        },
+        limit: (n: number) => Promise.resolve({ data: rows.slice(0, n), error: null }),
+      };
+      return chain;
+    },
+    update: (patch: Record<string, unknown>) => ({
+      eq: (column: string, value: unknown) => ({
+        in: (_status: string, allowed: string[]) => ({
+          select: () => {
+            updates.push({ filters: { [column]: value }, allowed, patch });
+            if (options.failUpdate) {
+              return Promise.resolve({ data: null, error: { message: 'boom' } });
+            }
+            const matched = rows.filter(
+              (r) =>
+                (column === 'id' ? r.id : r.whatsapp_message_id) === value &&
+                allowed.includes(r.status)
+            );
+            for (const r of matched) r.status = String(patch.status);
+            return Promise.resolve({
+              data: matched.map((r) => ({ id: r.id })),
+              error: null,
+            });
+          },
+        }),
+      }),
+    }),
+  };
+
+  const db = {
+    from(table: string) {
+      if (table === 'broadcasts') return broadcastsTable;
+      if (table === 'broadcast_recipients') return recipientsTable;
+      throw new Error(`unexpected table ${table}`);
     },
   } as unknown as SupabaseClient;
-  return { db, updates, latestQuery };
+  return { db, updates, recipientQuery, broadcastQuery };
 }
 
 const NOW = new Date('2026-10-16T12:00:00.000Z');
@@ -142,20 +199,23 @@ describe('isReplyAttributable', () => {
 });
 
 describe('flagBroadcastReply', () => {
-  it('looks up only the most recent recipient row for the contact in the account', async () => {
-    const { db, latestQuery } = makeDb([{ id: 'r1', status: 'read', sent_at: hoursAgo(1) }]);
+  it('reads the newest recipient rows for the contact, then checks the account on broadcasts', async () => {
+    const { db, recipientQuery, broadcastQuery } = makeDb([
+      { id: 'r1', status: 'read', sent_at: hoursAgo(1), broadcast_id: 'b-1' },
+    ]);
     await expect(flagBroadcastReply(db, 'acc-1', 'contact-1', NOW)).resolves.toBe('updated');
-    expect(latestQuery).toMatchObject({
+    expect(recipientQuery).toMatchObject({
       contact_id: 'contact-1',
-      'broadcasts.account_id': 'acc-1',
       order: ['created_at', false],
     });
+    expect(recipientQuery.columns).not.toMatch(/[!()]/);
+    expect(broadcastQuery).toMatchObject({ account_id: 'acc-1', 'id in': ['b-1'] });
   });
 
   it('does not walk back to an older broadcast on a second inbound message', async () => {
     const rows = [
-      { id: 'newest', status: 'read', sent_at: hoursAgo(1) },
-      { id: 'older', status: 'read', sent_at: hoursAgo(30) },
+      { id: 'newest', status: 'read', sent_at: hoursAgo(1), broadcast_id: 'b-1' },
+      { id: 'older', status: 'read', sent_at: hoursAgo(30), broadcast_id: 'b-1' },
     ];
     const { db } = makeDb(rows);
     await flagBroadcastReply(db, 'acc-1', 'contact-1', NOW);
@@ -164,14 +224,32 @@ describe('flagBroadcastReply', () => {
   });
 
   it('ignores a reply to a broadcast sent outside the window', async () => {
-    const rows = [{ id: 'r1', status: 'delivered', sent_at: hoursAgo(24 * 8) }];
+    const rows = [{ id: 'r1', status: 'delivered', sent_at: hoursAgo(24 * 8), broadcast_id: 'b-1' }];
+    const { db, updates } = makeDb(rows);
+    await expect(flagBroadcastReply(db, 'acc-1', 'contact-1', NOW)).resolves.toBe('skipped');
+    expect(updates).toHaveLength(0);
+  });
+
+  it('skips a broadcast that belongs to another account', async () => {
+    const rows = [{ id: 'r1', status: 'sent', sent_at: hoursAgo(1), broadcast_id: 'b-other' }];
+    const { db, updates } = makeDb(rows, {
+      broadcasts: [{ id: 'b-other', account_id: 'acc-2' }],
+    });
+    await expect(flagBroadcastReply(db, 'acc-1', 'contact-1', NOW)).resolves.toBe('skipped');
+    expect(updates).toHaveLength(0);
+  });
+
+  it('skips when the newest recipient row has no broadcast', async () => {
+    const rows = [{ id: 'r1', status: 'sent', sent_at: hoursAgo(1), broadcast_id: null }];
     const { db, updates } = makeDb(rows);
     await expect(flagBroadcastReply(db, 'acc-1', 'contact-1', NOW)).resolves.toBe('skipped');
     expect(updates).toHaveLength(0);
   });
 
   it('guards the update so a concurrent reply cannot flag it twice', async () => {
-    const { db, updates } = makeDb([{ id: 'r1', status: 'sent', sent_at: hoursAgo(1) }]);
+    const { db, updates } = makeDb([
+      { id: 'r1', status: 'sent', sent_at: hoursAgo(1), broadcast_id: 'b-1' },
+    ]);
     await flagBroadcastReply(db, 'acc-1', 'contact-1', NOW);
     expect(updates[0].filters).toEqual({ id: 'r1' });
     expect(updates[0].allowed).not.toContain('replied');

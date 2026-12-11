@@ -9,8 +9,10 @@ const h = vi.hoisted(() => ({
   retrieveCatalogue: vi.fn(),
   generateReply: vi.fn(),
   engineSendText: vi.fn(),
+  engineSendMedia: vi.fn(),
   loadAccountMetaCredentials: vi.fn(),
   sendTypingIndicator: vi.fn(),
+  enrollStockWaitlist: vi.fn(),
   state: {
     conv: null as Record<string, unknown> | null,
     autoResponders: [] as { id: string }[],
@@ -28,13 +30,20 @@ vi.mock('@/lib/woocommerce/retrieve-products', async (orig) => ({
   ...(await orig<typeof import('@/lib/woocommerce/retrieve-products')>()),
   retrieveCatalogue: h.retrieveCatalogue,
 }))
-vi.mock('./generate', () => ({ generateReply: h.generateReply }))
+vi.mock('./generate', () => ({
+  generateReply: h.generateReply,
+  AUTO_REPLY_RATE_LIMIT_WAIT_MS: 40_000,
+}))
 vi.mock('@/lib/flows/meta-send', () => ({
   engineSendText: h.engineSendText,
+  engineSendMedia: h.engineSendMedia,
   loadAccountMetaCredentials: h.loadAccountMetaCredentials,
 }))
 vi.mock('@/lib/whatsapp/meta-api', () => ({
   sendTypingIndicator: h.sendTypingIndicator,
+}))
+vi.mock('@/lib/woocommerce/waitlist', () => ({
+  enrollStockWaitlist: h.enrollStockWaitlist,
 }))
 vi.mock('./admin-client', () => ({
   supabaseAdmin: () => ({
@@ -82,6 +91,7 @@ vi.mock('./admin-client', () => ({
 }))
 
 import { dispatchInboundToAiReply } from './auto-reply'
+import { productImageCaption } from './product-images'
 import { fixtureSnapshot } from '@/lib/woocommerce/catalogue-fixtures'
 import { planConversation } from '@/lib/woocommerce/query-planner'
 import {
@@ -147,11 +157,13 @@ beforeEach(() => {
   h.retrieveCatalogue.mockResolvedValue(NO_STORE)
   h.generateReply.mockResolvedValue({ text: 'Hello!', handoff: false })
   h.engineSendText.mockResolvedValue({ whatsapp_message_id: 'm1' })
+  h.engineSendMedia.mockResolvedValue({ whatsapp_message_id: 'm-media' })
   h.loadAccountMetaCredentials.mockResolvedValue({
     phoneNumberId: 'pn-1',
     accessToken: 'tok',
   })
   h.sendTypingIndicator.mockResolvedValue(undefined)
+  h.enrollStockWaitlist.mockResolvedValue({ enrolled: true, rowId: 'w1' })
 })
 
 describe('dispatchInboundToAiReply — eligibility gates', () => {
@@ -166,6 +178,130 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     expect(h.engineSendText).toHaveBeenCalledWith(
       expect.objectContaining({ conversationId: 'conv-1', text: 'Hello!' }),
     )
+  })
+
+  it('enrolls a restock waitlist and strips the sentinel before send', async () => {
+    h.retrieveCatalogue.mockResolvedValue(retrieval(['Notify me for Herbarium']))
+    h.generateReply.mockResolvedValue({
+      text: 'Sure! [[WAITLIST:14]] We will notify you.',
+      handoff: false,
+    })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.enrollStockWaitlist).toHaveBeenCalledWith(
+      expect.objectContaining({ productId: 14, conversationId: 'conv-1' }),
+    )
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'Sure! We will notify you.',
+      }),
+    )
+  })
+
+  it('sends product images and strips IMAGE sentinels before text send', async () => {
+    const cat = retrieval(['share pictures of Heritage Motif'])
+    h.retrieveCatalogue.mockResolvedValue(cat)
+    const withImages = cat.items.filter((i) => i.imageUrl).slice(0, 2)
+    expect(withImages.length).toBeGreaterThanOrEqual(1)
+    h.generateReply.mockResolvedValue({
+      text: `Here are the designs [[IMAGE:${withImages[0].id}]] ${
+        withImages[1] ? `[[IMAGE:${withImages[1].id}]]` : ''
+      } ${withImages[0].permalink}`,
+      handoff: false,
+    })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: expect.not.stringContaining('IMAGE'),
+      }),
+    )
+    expect(h.engineSendMedia).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'image',
+        link: withImages[0].imageUrl,
+        caption: productImageCaption(withImages[0]),
+        aiGenerated: true,
+      }),
+    )
+    if (withImages[1]) {
+      expect(h.engineSendMedia).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'image',
+          link: withImages[1].imageUrl,
+          caption: productImageCaption(withImages[1]),
+        }),
+      )
+    }
+  })
+
+  it('keeps the link out of the intro when that product is sent as a photo', async () => {
+    const cat = retrieval(['share pictures of Heritage Motif'])
+    const item = cat.items.find((i) => i.imageUrl)!
+    h.retrieveCatalogue.mockResolvedValue(cat)
+    h.generateReply.mockResolvedValue({
+      text: `Here are the designs! [[IMAGE:${item.id}]] ${item.name} — ${item.permalink}`,
+      handoff: false,
+    })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: expect.stringMatching(/^Here are the designs!/),
+      }),
+    )
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.not.stringContaining(item.permalink) }),
+    )
+    expect(h.engineSendMedia).toHaveBeenCalledWith(
+      expect.objectContaining({ caption: productImageCaption(item), link: item.imageUrl }),
+    )
+  })
+
+  it('skips IMAGE ids that are missing or have no imageUrl', async () => {
+    const cat = retrieval(['share pictures of Heritage Motif'])
+    const known = cat.items.find((i) => i.imageUrl)
+    expect(known).toBeTruthy()
+    h.retrieveCatalogue.mockResolvedValue({
+      ...cat,
+      items: [{ ...known!, imageUrl: null }],
+    })
+    h.generateReply.mockResolvedValue({
+      text: `Photos [[IMAGE:${known!.id}]] [[IMAGE:999999]] ${known!.permalink}`,
+      handoff: false,
+    })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).toHaveBeenCalled()
+    expect(h.engineSendMedia).not.toHaveBeenCalled()
+  })
+
+  it('still sends text when a product image send fails', async () => {
+    const cat = retrieval(['share pictures of Heritage Motif'])
+    const item = cat.items.find((i) => i.imageUrl)!
+    h.retrieveCatalogue.mockResolvedValue(cat)
+    h.generateReply.mockResolvedValue({
+      text: `Here [[IMAGE:${item.id}]] ${item.permalink}`,
+      handoff: false,
+    })
+    h.engineSendMedia.mockRejectedValueOnce(new Error('Meta media failed'))
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.any(String) }),
+    )
+    expect(h.engineSendMedia).toHaveBeenCalled()
+  })
+
+  it('sends the photo caption as text when the photo send fails', async () => {
+    const cat = retrieval(['share pictures of Heritage Motif'])
+    const item = cat.items.find((i) => i.imageUrl)!
+    h.retrieveCatalogue.mockResolvedValue(cat)
+    h.generateReply.mockResolvedValue({
+      text: `Here [[IMAGE:${item.id}]]`,
+      handoff: false,
+    })
+    h.engineSendMedia.mockRejectedValueOnce(new Error('Meta media failed'))
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({ text: productImageCaption(item), aiGenerated: true }),
+    )
+    expect(productImageCaption(item)).toContain(item.permalink)
   })
 
   it('grounds the reply in retrieved knowledge', async () => {

@@ -61,6 +61,24 @@ describe('mapRestProduct', () => {
   it('returns null without a permalink', () => {
     expect(mapRestProduct({ id: 1, name: 'x' })).toBeNull()
   })
+
+  it('reads Queen from the SKU when the Size attribute is empty', () => {
+    const product = mapRestProduct({
+      id: 1452,
+      name: 'Autumn Petals 5-Piece Cotton 3D Set – Autumn Glow',
+      permalink: 'https://bajajhomeandliving.com.au/product/autumn-petals-cotton-bedsheet-set/',
+      sku: 'L1-PC-AP-AG-QN-5P',
+      price: '119.00',
+      stock_status: 'instock',
+      attributes: [{ name: 'Size', options: [] }],
+      categories: [
+        { name: '100% Cotton Collection', slug: '3d-print-cotton-250-tc-queen-only-5-piece-sets' },
+      ],
+      short_description: '<p>autumn florals in burnt orange and golden yellow</p>',
+    })
+    expect(product?.sizeSlug).toBe('queen')
+    expect(product?.blurb).toContain('golden yellow')
+  })
 })
 
 describe('stripHtml', () => {

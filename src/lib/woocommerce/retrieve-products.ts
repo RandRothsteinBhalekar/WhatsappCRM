@@ -7,8 +7,9 @@ import {
   type CatalogueSnapshot,
   type ProductType,
 } from './catalogue'
-import { COLOR_FAMILY_LABEL } from './colors'
-import { planConversation, type PlannedQuery } from './query-planner'
+import { COLOR_FAMILY_LABEL, NEAR_COLOR_FAMILIES } from './colors'
+import { patternFamiliesOf } from './patterns'
+import { planConversation, type PlannedQuery, type PlannedRelation } from './query-planner'
 
 const MAX_EXCERPTS = 5
 const MAX_COLOR_NAMES = 12
@@ -37,6 +38,10 @@ export interface SelectOptions {
   /** Permalinks already sent in the latest assistant message. */
   citedPermalinks?: string[]
   customer?: CatalogueCustomer | null
+  /** Recent customer turns, used to rank a product-photo match. */
+  customerTurns?: string[]
+  /** Product links in the last bot reply; the anchor when a relation turn has no quote. */
+  anchorUrls?: string[]
 }
 
 export interface ProductRetrieval extends CatalogueSelection {
@@ -175,16 +180,311 @@ function distinctColorNames(items: CatalogueItem[], limit: number): string[] {
   return out
 }
 
+const PHOTO_TURN_RE = /Customer sent a product photo|\[Photo looks like:/i
+const RANK_STOP = new Set([
+  'a', 'an', 'the', 'this', 'that', 'with', 'and', 'or', 'of', 'in', 'on', 'for', 'to',
+  'is', 'are', 'be', 'it', 'can', 'get', 'me', 'you', 'we', 'do', 'have', 'shown',
+  'styled', 'featuring', 'from', 'into', 'your', 'our', 'my', 'like', 'looks',
+])
+
+function rankTokens(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const raw of text.toLowerCase().split(/[^a-z0-9]+/)) {
+    if (!raw || RANK_STOP.has(raw)) continue
+    if (raw.length < 2 && !/\d/.test(raw)) continue
+    const stem = raw.length > 4 && raw.endsWith('s') && !raw.endsWith('ss') ? raw.slice(0, -1) : raw
+    if (RANK_STOP.has(stem)) continue
+    out.add(stem)
+  }
+  return out
+}
+
+/** Latest product-photo turn only, so older photos in the thread never pollute ranking. */
+function photoQueryText(turns: string[] | undefined): string | null {
+  const list = turns ?? []
+  for (let i = list.length - 1; i >= 0; i--) {
+    const t = list[i]?.trim()
+    if (t && PHOTO_TURN_RE.test(t)) return t
+  }
+  return null
+}
+
+/** How many photo words show up in the name, colour, or short description. */
+function photoOverlap(item: CatalogueItem, query: Set<string>): number {
+  const hay = rankTokens([item.name, item.colorName, item.blurb].filter(Boolean).join(' '))
+  let score = 0
+  for (const token of query) if (hay.has(token)) score++
+  return score
+}
+
+/** A maroon ground is sold as Terracotta in this catalogue. */
+const GROUND_COLOR_ALIASES: Record<string, string[]> = {
+  maroon: ['terracotta'],
+  burgundy: ['terracotta'],
+  wine: ['terracotta'],
+  crimson: ['terracotta'],
+}
+
+function rankPhotoMatches(items: CatalogueItem[], photoText: string): CatalogueItem[] {
+  const query = rankTokens(photoText)
+  for (const [word, extra] of Object.entries(GROUND_COLOR_ALIASES)) {
+    if (query.has(word)) for (const token of extra) query.add(token)
+  }
+  return [...items].sort(
+    (a, b) =>
+      Number(b.inStock) - Number(a.inStock) || photoOverlap(b, query) - photoOverlap(a, query),
+  )
+}
+
+function itemPatterns(item: CatalogueItem): string[] {
+  if (item.patterns && item.patterns.length > 0) return item.patterns
+  return patternFamiliesOf([item.name, item.design, item.blurb].filter(Boolean).join(' '))
+}
+
+function designColorKey(item: CatalogueItem): string {
+  return `${item.design.toLowerCase()}::${(item.colorName ?? '').toLowerCase()}`
+}
+
+function dedupeDesignColor(items: CatalogueItem[]): CatalogueItem[] {
+  const seen = new Set<string>()
+  const out: CatalogueItem[] = []
+  for (const item of items) {
+    const key = designColorKey(item)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(item)
+  }
+  return out
+}
+
+function summarizeGroup(rep: CatalogueItem, all: CatalogueItem[]): string {
+  const key = designColorKey(rep)
+  const variants = all.filter((i) => designColorKey(i) === key)
+  const sizeBits: string[] = []
+  const seenSizes = new Set<string>()
+  for (const v of variants) {
+    const label = v.size ? `${v.size} ${v.priceLabel}` : v.priceLabel
+    if (!seenSizes.has(label)) {
+      seenSizes.add(label)
+      sizeBits.push(label)
+    }
+  }
+  return `${rep.name} — ${sizeBits.join(', ')}`
+}
+
+function normalizeMatchName(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[\u2010-\u2015-]/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+function matchesRequestedTypes(item: CatalogueItem, types: PlannedQuery['types']): boolean {
+  if (types.length === 0) return true
+  return types.includes(item.type as never) || (types.includes('quilt_cover') && Boolean(item.includesQuiltCover))
+}
+
+function selectPhotoTiers(
+  pool: CatalogueItem[],
+  plan: PlannedQuery,
+  photoText: string | null,
+  priorFacts: string[],
+  baseMatch: MatchLevel,
+  visualPool: CatalogueItem[] = pool,
+  allItems: CatalogueItem[] = visualPool,
+): CatalogueSelection {
+  const photo = plan.photo!
+  const wantedColors = new Set(photo.colors)
+  const wantedPatterns = new Set(photo.patterns)
+  const nearColors = new Set<string>()
+  for (const c of photo.colors) {
+    for (const near of NEAR_COLOR_FAMILIES[c] ?? []) {
+      if (!wantedColors.has(near)) nearColors.add(near)
+    }
+  }
+
+  const ranked = photoText ? rankPhotoMatches(pool, photoText) : inStockFirst(pool)
+  const hasColor = (i: CatalogueItem) =>
+    wantedColors.size > 0 && i.colorFamilies.some((f) => wantedColors.has(f))
+  const hasNearColor = (i: CatalogueItem) =>
+    nearColors.size > 0 && i.colorFamilies.some((f) => nearColors.has(f))
+  const hasPattern = (i: CatalogueItem) =>
+    wantedPatterns.size > 0 && itemPatterns(i).some((p) => wantedPatterns.has(p))
+
+  const tier1Raw =
+    wantedColors.size > 0 && wantedPatterns.size > 0
+      ? ranked.filter((i) => hasColor(i) && hasPattern(i))
+      : wantedColors.size > 0
+        ? ranked.filter((i) => hasColor(i))
+        : ranked.filter((i) => hasPattern(i))
+
+  const tier1Keys = new Set(tier1Raw.map(designColorKey))
+  const tier2Raw =
+    wantedColors.size > 0
+      ? ranked.filter((i) => hasColor(i) && !tier1Keys.has(designColorKey(i)))
+      : []
+
+  const tier12Keys = new Set([...tier1Keys, ...tier2Raw.map(designColorKey)])
+  const tier3Raw =
+    wantedPatterns.size > 0
+      ? ranked.filter(
+          (i) =>
+            hasPattern(i) &&
+            !tier12Keys.has(designColorKey(i)) &&
+            (nearColors.size === 0 || hasNearColor(i)),
+        )
+      : []
+
+  // Visual comparison (photo vs product images), already ordered best first.
+  // Looked up against visualPool (size/design/pieces/price applied, but NOT
+  // the type filter) so a 7-piece set or quilt-cover mismatch never drops the
+  // matched design silently.
+  const orderedVisualPool = inStockFirst(visualPool)
+  const byName = new Map<string, CatalogueItem>()
+  for (const item of orderedVisualPool) {
+    const key = normalizeMatchName(item.name)
+    if (!byName.has(key)) byName.set(key, item)
+  }
+  const allByName = new Map<string, CatalogueItem[]>()
+  for (const item of allItems) {
+    const key = normalizeMatchName(item.name)
+    const list = allByName.get(key)
+    if (list) list.push(item)
+    else allByName.set(key, [item])
+  }
+
+  const t0Raw: CatalogueItem[] = []
+  const droppedMatchFacts: string[] = []
+  const seenDropped = new Set<string>()
+  for (const name of photo.matchNames ?? []) {
+    const key = normalizeMatchName(name)
+    const hit = byName.get(key)
+    if (hit) {
+      t0Raw.push(hit)
+      continue
+    }
+    if (seenDropped.has(key)) continue
+    const fullMatches = allByName.get(key)
+    if (fullMatches && fullMatches.length > 0) {
+      seenDropped.add(key)
+      const sizes = sizesLine(fullMatches)
+      droppedMatchFacts.push(
+        sizes
+          ? `The photo matches ${fullMatches[0].name}, which is not available in the requested size/price (available in: ${sizes}).`
+          : `The photo matches ${fullMatches[0].name}, which is not available in the requested size/price.`,
+      )
+    }
+  }
+  const t0 = dedupeDesignColor(t0Raw)
+
+  const t1 = dedupeDesignColor(tier1Raw)
+  const t2 = dedupeDesignColor(tier2Raw)
+  const t3 = dedupeDesignColor(tier3Raw)
+
+  const picked: CatalogueItem[] = []
+  const pickedKeys = new Set<string>()
+  const addUpTo = (list: CatalogueItem[], max: number) => {
+    let added = 0
+    for (const item of list) {
+      if (picked.length >= MAX_EXCERPTS || added >= max) break
+      const key = designColorKey(item)
+      if (pickedKeys.has(key)) continue
+      pickedKeys.add(key)
+      picked.push(item)
+      added++
+    }
+  }
+
+  addUpTo(t0, 3)
+  addUpTo(t1, 2)
+  addUpTo(t2, 2)
+  addUpTo(t3, 2)
+  // Fill any remaining slots up to MAX_EXCERPTS.
+  addUpTo(t0, MAX_EXCERPTS)
+  addUpTo(t1, MAX_EXCERPTS)
+  addUpTo(t2, MAX_EXCERPTS)
+  addUpTo(t3, MAX_EXCERPTS)
+
+  const facts = [...priorFacts]
+  if (t0.length > 0) {
+    facts.push(
+      `Closest match to the photo (visual comparison): ${t0
+        .slice(0, 3)
+        .map((i) => summarizeGroup(i, visualPool))
+        .join('; ')}.`,
+    )
+    if (plan.types.length > 0) {
+      for (const item of t0.slice(0, 3)) {
+        if (matchesRequestedTypes(item, plan.types)) continue
+        const detail = item.included ? `includes ${item.included}` : TYPE_SINGULAR[item.type]
+        facts.push(`The photo matches ${item.name} (${detail}).`)
+      }
+    }
+  }
+  for (const fact of droppedMatchFacts) facts.push(fact)
+  if (t1.length > 0) {
+    facts.push(
+      `Closest match (same colour and pattern): ${t1
+        .slice(0, 2)
+        .map((i) => summarizeGroup(i, pool))
+        .join('; ')}.`,
+    )
+  }
+  if (t2.length > 0) {
+    facts.push(
+      `Same colour, other patterns: ${t2
+        .slice(0, 3)
+        .map((i) => summarizeGroup(i, pool))
+        .join('; ')}.`,
+    )
+  }
+  if (t3.length > 0) {
+    facts.push(
+      `Same pattern, similar colours: ${t3
+        .slice(0, 3)
+        .map((i) => summarizeGroup(i, pool))
+        .join('; ')}.`,
+    )
+  }
+
+  const tierMatch: MatchLevel =
+    t0.length > 0 || t1.length > 0
+      ? 'exact'
+      : t2.length > 0 || t3.length > 0
+        ? 'partial'
+        : 'none'
+  const match: MatchLevel = baseMatch === 'none' ? 'none' : tierMatch
+  const items = picked.length > 0 ? picked : dedupeDesignColor(ranked).slice(0, MAX_EXCERPTS)
+  const scope = describeScope(plan)
+
+  return {
+    items,
+    facts,
+    match,
+    headline:
+      match === 'exact'
+        ? 'Here is the closest match from our store:'
+        : match === 'partial'
+          ? `Here are the closest ${scope} in similar colours and patterns:`
+          : `We don't have an exact match for ${scope}, but here are the closest options:`,
+  }
+}
+
 export function formatCatalogueExcerpt(item: CatalogueItem): string {
   return [
+    `id:${item.id}`,
     item.name,
+    item.sku ? `SKU: ${item.sku}` : null,
     TYPE_SINGULAR[item.type],
+    item.included ? `Includes: ${item.included}` : null,
     item.size ? `Size: ${item.size}` : null,
     item.colorName ? `Colour: ${item.colorName}` : null,
     item.threadCount,
     item.priceLabel,
     item.inStock ? 'In stock' : 'Out of stock',
     item.permalink,
+    item.imageUrl ? `Image: ${item.imageUrl}` : null,
   ]
     .filter(Boolean)
     .join(' | ')
@@ -267,6 +567,202 @@ function runFilters(
   return { pool, facts, match }
 }
 
+const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>()]+/gi
+
+/** Case, dash and spacing folded, so a quoted name matches the catalogue name. */
+function normalizeName(text: string): string {
+  return text.replace(/[\u2010-\u2014]/g, '-').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+/**
+ * The catalogue product a relation question is about ("same colour, different
+ * pattern"). Order: a product link in the quote, then the longest catalogue
+ * name found in the quote, then the single product linked in the last bot turn.
+ * Null when none of those names one product, so the caller asks which one.
+ */
+export function resolveAnchor(
+  items: CatalogueItem[],
+  anchorRef: string | null,
+  anchorUrls: string[] = [],
+): CatalogueItem | null {
+  if (anchorRef) {
+    for (const url of anchorRef.match(URL_IN_TEXT_RE) ?? []) {
+      const key = normalizePermalink(url)
+      const hit = items.find((item) => normalizePermalink(item.permalink) === key)
+      if (hit) return hit
+    }
+    const quoted = normalizeName(anchorRef)
+    let best: CatalogueItem | null = null
+    for (const item of items) {
+      const name = normalizeName(item.name)
+      if (name.length < 6 || !quoted.includes(name)) continue
+      if (!best || name.length > normalizeName(best.name).length) best = item
+    }
+    if (best) return best
+  }
+  const linked = new Map<string, CatalogueItem>()
+  for (const url of anchorUrls) {
+    const key = normalizePermalink(url)
+    const hit = items.find((item) => normalizePermalink(item.permalink) === key)
+    if (hit) linked.set(normalizePermalink(hit.permalink), hit)
+  }
+  return linked.size === 1 ? [...linked.values()][0] : null
+}
+
+/**
+ * Relation question about a known product. The anchor's type and size are
+ * kept unless this turn states its own; the relation decides the core
+ * filter. An empty core is an honest miss: a fact that says so, plus the
+ * closest options, never a silent widening.
+ */
+function selectRelation(
+  items: CatalogueItem[],
+  plan: PlannedQuery,
+  opts: SelectOptions,
+): CatalogueSelection {
+  const relation = plan.relation as PlannedRelation
+  const anchor = resolveAnchor(items, plan.anchorRef ?? null, opts.anchorUrls ?? [])
+  if (!anchor) {
+    return {
+      items: [],
+      facts: [
+        'The product the customer means is not known from this chat. Ask which product they mean (name it, or swipe-reply to its photo). Do not guess and do not list products.',
+      ],
+      match: 'none',
+      headline: '',
+    }
+  }
+
+  const typeNames: ProductType[] = plan.types.length > 0 ? plan.types : [anchor.type]
+  const typeOk = (i: CatalogueItem) => typeNames.includes(i.type)
+  const sizes = plan.sizeSlugs.length > 0 ? plan.sizeSlugs : anchor.sizeSlug ? [anchor.sizeSlug] : []
+  const sizeOk = (i: CatalogueItem) => sizes.length === 0 || (i.sizeSlug != null && sizes.includes(i.sizeSlug))
+  const scope = `${sizes.length > 0 ? `${joinOr(sizes.map(sizeLabel))} ` : ''}${joinOr(typeNames.map((t) => TYPE_LABEL[t]))}`
+  const anchorDesign = normalizeName(anchor.design)
+  const sameDesign = (i: CatalogueItem) => normalizeName(i.design) === anchorDesign
+  const sharesFamily = (i: CatalogueItem) => i.colorFamilies.some((f) => anchor.colorFamilies.includes(f))
+  const anchorIsSame = (i: CatalogueItem) =>
+    normalizePermalink(i.permalink) === normalizePermalink(anchor.permalink)
+  const keepColor = relation.keepColor && anchor.colorFamilies.length > 0
+  const colorWord = keepColor ? colorPhrase(anchor.colorFamilies) : ''
+  const sharedBase = items.filter((i) => typeOk(i) && sizeOk(i))
+
+  const common = [`The customer means ${anchor.name}.`]
+  const hit = (core: CatalogueItem[], wants: string, headline: string): CatalogueSelection => ({
+    items: diversify(inStockFirst(core), MAX_EXCERPTS),
+    facts: [...common, wants, `Matching products: ${core.length}.`],
+    match: 'exact',
+    headline,
+  })
+  const miss = (closest: CatalogueItem[], wants: string, fact: string, headline: string): CatalogueSelection => ({
+    items: diversify(inStockFirst(closest), MAX_EXCERPTS),
+    facts: [...common, wants, fact],
+    match: 'none',
+    headline,
+  })
+
+  switch (relation.kind) {
+    case 'other_design': {
+      const core = sharedBase.filter((i) => !sameDesign(i) && (!keepColor || sharesFamily(i)))
+      const wants = keepColor
+        ? `They want the same colour (${colorWord}) in a different pattern, in ${scope}.`
+        : `They want a different pattern, in ${scope}.`
+      const headline = keepColor
+        ? `Here are other ${scope} in ${colorWord}:`
+        : `Here are other ${scope} designs:`
+      if (core.length > 0) return hit(core, wants, headline)
+      const closest = sharedBase.filter((i) => !sameDesign(i))
+      const names = distinctColorNames(closest, MAX_COLOR_NAMES).join(', ')
+      return miss(
+        closest,
+        wants,
+        keepColor
+          ? `We do not have another pattern in ${colorWord} for ${scope}. Other patterns in ${scope} come in: ${names || 'no other colours'}.`
+          : `We do not have another pattern in ${scope}.`,
+        `We don't have another pattern in ${scope}, but here are the closest options:`,
+      )
+    }
+    case 'other_color': {
+      const core = items.filter(
+        (i) =>
+          sameDesign(i) &&
+          typeOk(i) &&
+          sizeOk(i) &&
+          normalizeName(i.colorName ?? '') !== normalizeName(anchor.colorName ?? ''),
+      )
+      const wants = `They want ${anchor.design} in a different colour, in ${scope}.`
+      const headline = `Here are ${anchor.design} in other colours:`
+      if (core.length > 0) return hit(core, wants, headline)
+      // The anchor is the product they already have; offer the rest of the design.
+      const closest = items.filter((i) => sameDesign(i) && typeOk(i) && !anchorIsSame(i))
+      const sizesOfDesign = sizesLine(closest) || 'no current sizes'
+      return miss(
+        closest,
+        wants,
+        `${anchor.design} is not in another colour in ${scope}. ${anchor.design} comes in: ${sizesOfDesign}.`,
+        `${anchor.design} is not in another colour in ${scope}, but here are its other options:`,
+      )
+    }
+    case 'other_size': {
+      const base = items.filter(
+        (i) => typeOk(i) && sameDesign(i) && (sharesFamily(i) || i.colorFamilies.length === 0),
+      )
+      // The same colourway in the new size comes first, then other shades of the family.
+      const sameColourway = (i: CatalogueItem) =>
+        normalizeName(i.colorName ?? '') === normalizeName(anchor.colorName ?? '')
+      const core = base
+        .filter(sizeOk)
+        .sort((a, b) => Number(sameColourway(b)) - Number(sameColourway(a)))
+      const wants = `They want ${anchor.design} in ${joinOr(sizes.map(sizeLabel))}.`
+      const headline = `Here is ${anchor.design} in ${joinOr(sizes.map(sizeLabel))}:`
+      if (core.length > 0) return hit(core, wants, headline)
+      return miss(
+        base,
+        wants,
+        `${anchor.name} is not stocked in ${joinOr(sizes.map(sizeLabel))}. ${anchor.design} sizes available: ${sizesLine(base) || 'no current sizes'}.`,
+        `${anchor.name} is not stocked in ${joinOr(sizes.map(sizeLabel))}, but here are its other sizes:`,
+      )
+    }
+    case 'similar': {
+      const score = (i: CatalogueItem) =>
+        (sharesFamily(i) ? 2 : 0) +
+        (i.patterns ?? []).filter((p) => (anchor.patterns ?? []).includes(p)).length
+      const core = sharedBase
+        .filter((i) => !anchorIsSame(i))
+        .sort((a, b) => score(b) - score(a))
+      const wants = `They want something similar to ${anchor.design}, in ${scope}.`
+      const headline = `Here are similar ${scope}:`
+      if (core.length > 0) return hit(core, wants, headline)
+      return miss(
+        [],
+        wants,
+        `Nothing else similar to ${anchor.name} is stocked in ${scope}.`,
+        `Nothing else similar to ${anchor.name} is stocked in ${scope}.`,
+      )
+    }
+    case 'cheaper': {
+      const price = anchor.priceAmount
+      const others = sharedBase.filter((i) => !anchorIsSame(i) && i.priceAmount != null)
+      const core = others
+        .filter((i) => price != null && (i.priceAmount as number) < price)
+        .sort((a, b) => (a.priceAmount as number) - (b.priceAmount as number))
+      const wants = `They want something cheaper than ${anchor.name}, in ${scope}.`
+      const headline = `Here are cheaper ${scope}, lowest price first:`
+      if (core.length > 0) return hit(core, wants, headline)
+      const closest = [...others].sort((a, b) => (a.priceAmount as number) - (b.priceAmount as number))
+      const lowest = closest[0]?.priceAmount
+      return miss(
+        closest,
+        wants,
+        price == null
+          ? `The price of ${anchor.name} is not listed, so cheaper options cannot be compared.`
+          : `Nothing in ${scope} is cheaper than ${money(price)}. The lowest price there is ${lowest != null ? money(lowest) : 'unknown'}.`,
+        `Nothing in ${scope} is cheaper than ${anchor.name}, but here are the lowest prices:`,
+      )
+    }
+  }
+}
+
 /** Pure catalogue filter + facts for one plan. */
 export function selectFromCatalogue(
   items: CatalogueItem[],
@@ -322,7 +818,9 @@ export function selectFromCatalogue(
   const typeStep: FilterStep = {
     active: plan.types.length > 0,
     hard: true,
-    test: (i) => plan.types.includes(i.type as never),
+    test: (i) =>
+      plan.types.includes(i.type as never) ||
+      (plan.types.includes('quilt_cover') && Boolean(i.includesQuiltCover)),
     miss: (pool) =>
       `We do not stock ${describeScope(plan, { color: false, price: false, design: false })}. Available instead: ${typesLine(pool)}.`,
   }
@@ -399,6 +897,26 @@ export function selectFromCatalogue(
     }
   }
 
+  if (plan.relation) return selectRelation(items, plan, opts)
+
+  if (plan.photo && plan.intent === 'search') {
+    const res = runFilters(items, [sizeStep, typeStep, designStep, piecesStep, priceStep])
+    const visualRes =
+      typeStep.active
+        ? runFilters(items, [sizeStep, designStep, piecesStep, priceStep])
+        : res
+    const photoText = photoQueryText(opts.customerTurns)
+    return selectPhotoTiers(
+      res.pool,
+      plan,
+      photoText,
+      [...facts, ...res.facts],
+      res.match,
+      visualRes.pool,
+      items,
+    )
+  }
+
   const res = runFilters(items, [sizeStep, typeStep, designStep, piecesStep, colorStep, priceStep])
   let pool = inStockFirst(res.pool)
   if (plan.maxPrice != null) {
@@ -408,6 +926,8 @@ export function selectFromCatalogue(
         (a.priceAmount ?? Infinity) - (b.priceAmount ?? Infinity),
     )
   }
+  const photoText = photoQueryText(opts.customerTurns)
+  if (photoText) pool = rankPhotoMatches(pool, photoText)
   const scope = describeScope(plan)
   if (plan.intent === 'order') {
     return orderSelection(items, pool, res.match, facts, opts)
@@ -416,7 +936,7 @@ export function selectFromCatalogue(
     facts.push(`Matching products: ${res.pool.length} ${scope}.`)
   }
   return {
-    items: diversify(pool, MAX_EXCERPTS),
+    items: photoText ? pool.slice(0, MAX_EXCERPTS) : diversify(pool, MAX_EXCERPTS),
     facts: [...facts, ...res.facts],
     match: res.match,
     headline:
@@ -526,6 +1046,49 @@ function emptyRetrieval(configured: boolean): ProductRetrieval {
 }
 
 /**
+ * The account's live catalogue snapshot. `snapshot` is null when no active
+ * store is set up or the fetch fails. `configured` is true once an active
+ * store exists. Never throws.
+ */
+export async function loadAccountCatalogue(
+  db: SupabaseClient,
+  accountId: string,
+  loadSnapshot: typeof loadCatalogue = loadCatalogue,
+): Promise<{ configured: boolean; snapshot: CatalogueSnapshot | null }> {
+  let configured = false
+  try {
+    const { data, error } = await db
+      .from('woocommerce_configs')
+      .select('store_url, is_active, consumer_key, consumer_secret')
+      .eq('account_id', accountId)
+      .maybeSingle()
+    if (error) {
+      console.error('[woocommerce] config load failed:', error)
+      return { configured: false, snapshot: null }
+    }
+    if (!data?.is_active || !data.store_url) return { configured: false, snapshot: null }
+    configured = true
+
+    let consumerKey = decryptSecret((data.consumer_key as string | null) ?? null)
+    let consumerSecret = decryptSecret((data.consumer_secret as string | null) ?? null)
+    if (!consumerKey || !consumerSecret) {
+      consumerKey = null
+      consumerSecret = null
+    }
+
+    const snapshot = await loadSnapshot({
+      storeUrl: data.store_url as string,
+      consumerKey,
+      consumerSecret,
+    })
+    return { configured, snapshot }
+  } catch (err) {
+    console.error('[woocommerce] catalogue load failed:', err)
+    return { configured, snapshot: null }
+  }
+}
+
+/**
  * Plan + filter the live catalogue for the customer's recent turns.
  * Best-effort: config or fetch failures return an empty retrieval.
  */
@@ -537,38 +1100,20 @@ export async function retrieveCatalogue(
     loadSnapshot?: typeof loadCatalogue
     citedPermalinks?: string[]
     customer?: CatalogueCustomer | null
+    anchorUrls?: string[]
   } = {},
 ): Promise<ProductRetrieval> {
-  let configured = false
+  const loaded = await loadAccountCatalogue(db, accountId, opts.loadSnapshot)
+  const configured = loaded.configured
+  const snapshot = loaded.snapshot
+  if (!snapshot) return emptyRetrieval(configured)
   try {
-    const { data, error } = await db
-      .from('woocommerce_configs')
-      .select('store_url, is_active, consumer_key, consumer_secret')
-      .eq('account_id', accountId)
-      .maybeSingle()
-    if (error) {
-      console.error('[woocommerce] config load failed:', error)
-      return emptyRetrieval(false)
-    }
-    if (!data?.is_active || !data.store_url) return emptyRetrieval(false)
-    configured = true
-
-    let consumerKey = decryptSecret((data.consumer_key as string | null) ?? null)
-    let consumerSecret = decryptSecret((data.consumer_secret as string | null) ?? null)
-    if (!consumerKey || !consumerSecret) {
-      consumerKey = null
-      consumerSecret = null
-    }
-
-    const snapshot: CatalogueSnapshot = await (opts.loadSnapshot ?? loadCatalogue)({
-      storeUrl: data.store_url as string,
-      consumerKey,
-      consumerSecret,
-    })
     const plan = planConversation(customerTurns, { designs: snapshot.designs })
     const selection = selectFromCatalogue(snapshot.items, plan, {
       citedPermalinks: opts.citedPermalinks,
       customer: opts.customer,
+      customerTurns,
+      anchorUrls: opts.anchorUrls,
     })
     return {
       configured,

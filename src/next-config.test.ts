@@ -26,6 +26,14 @@ describe("next.config Cache-Control", () => {
     expect(await cacheControlFor("/api/whatsapp/templates")).toBe("no-store");
   });
 
+  it("allows long-lived cache on durable media bytes", async () => {
+    expect(
+      await cacheControlFor(
+        "/api/media/chat-media/account-1/inbound/voice.ogg",
+      ),
+    ).toBe("public, max-age=31536000, immutable");
+  });
+
   it.each(["/_next/static/chunks/app.js", "/_next/image"])(
     "leaves %s to Next's own caching",
     async (pathname) => {

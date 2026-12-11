@@ -74,10 +74,20 @@ export interface GenerateResult {
 export class AiError extends Error {
   readonly code: string
   readonly status: number
-  constructor(message: string, opts: { code?: string; status?: number } = {}) {
+  /**
+   * True when the same request may succeed a moment later: upstream 5xx
+   * and dropped connections. Timeouts, auth failures and 4xx are not
+   * retryable (a retry would fail the same way or blow the time budget).
+   */
+  readonly retryable: boolean
+  constructor(
+    message: string,
+    opts: { code?: string; status?: number; retryable?: boolean } = {},
+  ) {
     super(message)
     this.name = 'AiError'
     this.code = opts.code ?? 'ai_error'
     this.status = opts.status ?? 502
+    this.retryable = opts.retryable ?? false
   }
 }

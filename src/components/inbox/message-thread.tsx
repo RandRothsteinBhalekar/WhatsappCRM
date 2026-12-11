@@ -3,6 +3,7 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
+import { useCan } from "@/hooks/use-can";
 import { usePresence } from "@/hooks/use-presence";
 import { PresenceDot } from "@/components/presence/presence-dot";
 import { presenceLabel } from "@/lib/presence";
@@ -22,15 +23,14 @@ import {
   ChevronDown,
   UserPlus,
   Check,
-  Clock,
   ArrowLeft,
   RefreshCw,
   PanelRightOpen,
   PanelRightClose,
+  Eraser,
 } from "lucide-react";
-import { format, isToday, isYesterday, differenceInHours } from "date-fns";
+import { format, isToday, isYesterday } from "date-fns";
 import { useTranslations } from "next-intl";
-import { Badge } from "@/components/ui/badge";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -126,6 +126,20 @@ interface MessageThreadProps {
    */
   contactPanelOpen?: boolean;
   onToggleContactPanel?: () => void;
+  /**
+   * Fired after this chat's history is cleared. The contact is kept, so
+   * the parent drops the conversation from the list and closes the thread.
+   * The Clear chat button only renders when this is provided.
+   */
+  onConversationCleared?: (conversationId: string) => void;
+}
+
+/** Counts the purge endpoint reports for a dry run or a real purge. */
+interface PurgeCountsResponse {
+  messages: number;
+  files: number;
+  conversations: number;
+  skippedActive: number;
 }
 
 function parseMessageDate(dateStr: string | null | undefined): Date | null {
@@ -196,9 +210,9 @@ export function MessageThread({
   onRefresh,
   contactPanelOpen,
   onToggleContactPanel,
+  onConversationCleared,
 }: MessageThreadProps) {
   const t = useTranslations("Inbox.messageThread");
-  const tTimer = useTranslations("Inbox.sessionTimer");
   const tQuote = useTranslations("Inbox.replyQuote");
 
   const { user } = useAuth();
@@ -298,33 +312,6 @@ export function MessageThread({
       cancelled = true;
     };
   }, []);
-
-  // 24-hour session timer
-  const sessionInfo = useMemo(() => {
-    if (!messages.length) return { expired: false, remaining: "" };
-
-    // Find last customer message
-    const lastCustomerMsg = [...messages]
-      .reverse()
-      .find((m) => m.sender_type === "customer");
-
-    if (!lastCustomerMsg) return { expired: true, remaining: tTimer("noCustomerMessages") };
-
-    const hoursSince = differenceInHours(new Date(), new Date(lastCustomerMsg.created_at));
-    const expired = hoursSince >= 24;
-
-    if (expired) {
-      return { expired: true, remaining: tTimer("expired") };
-    }
-
-    const hoursLeft = 24 - hoursSince;
-    const remaining =
-      hoursLeft >= 1
-        ? tTimer("xhRemaining", { hours: Math.floor(hoursLeft) })
-        : tTimer("xmRemaining", { minutes: Math.floor(hoursLeft * 60) });
-
-    return { expired, remaining };
-  }, [messages, tTimer]);
 
   // Store latest callback in a ref so fetchMessages doesn't need to
   // depend on `onMessagesLoaded` — otherwise parent re-renders cause
@@ -968,6 +955,46 @@ export function MessageThread({
     [conversation, onAssignChange, t],
   );
 
+  // Clear chat: a dry run first so the confirm shows real counts, then the
+  // purge. Contacts are kept; the parent removes the chat from the list.
+  const canClearChats = useCan("send-messages");
+  const [clearingChat, setClearingChat] = useState(false);
+  const handleClearChat = useCallback(async () => {
+    if (!conversation || clearingChat) return;
+    setClearingChat(true);
+    try {
+      const previewRes = await fetch(
+        `/api/inbox/chats/purge?conversationId=${encodeURIComponent(conversation.id)}`,
+      );
+      const preview = (await previewRes.json().catch(() => null)) as PurgeCountsResponse | null;
+      if (!previewRes.ok || !preview) throw new Error(`HTTP ${previewRes.status}`);
+
+      if (preview.skippedActive > 0) {
+        toast.error(t("clearChatBlocked"));
+        return;
+      }
+      const confirmed = window.confirm(
+        t("clearChatConfirm", { messages: preview.messages, files: preview.files }),
+      );
+      if (!confirmed) return;
+
+      const res = await fetch("/api/inbox/chats/purge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversationId: conversation.id }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+      toast.success(t("clearChatDone"));
+      onConversationCleared?.(conversation.id);
+    } catch (err) {
+      console.error("Failed to clear chat:", err);
+      toast.error(t("clearChatFailed"));
+    } finally {
+      setClearingChat(false);
+    }
+  }, [conversation, clearingChat, onConversationCleared, t]);
+
   // Empty state — same WhatsApp-style doodle background as the active
   // thread below, so swapping between empty/selected doesn't change the
   // pattern under the user's eye.
@@ -1033,18 +1060,6 @@ export function MessageThread({
               {contactHandle(contact)}
             </p>
           </div>
-          {/* Session timer badge — hidden on the narrowest phones so
-              the name + back arrow keep their room. */}
-          <Badge
-            variant="outline"
-            className={cn(
-              "ml-1 hidden gap-1 border-border text-[10px] sm:inline-flex sm:ml-2",
-              sessionInfo.expired ? "text-red-400" : "text-primary"
-            )}
-          >
-            <Clock className="h-3 w-3" />
-            {sessionInfo.remaining}
-          </Badge>
         </div>
 
         <div className="flex items-center gap-2">
@@ -1094,6 +1109,21 @@ export function MessageThread({
               <RefreshCw
                 className={cn("h-3.5 w-3.5", isRefreshing && "animate-spin")}
               />
+            </button>
+          )}
+
+          {/* Clear chat — wipes this chat's history, keeps the contact.
+              Shown to agents and admins, the roles the API accepts. */}
+          {onConversationCleared && canClearChats && (
+            <button
+              type="button"
+              onClick={() => void handleClearChat()}
+              disabled={clearingChat}
+              aria-label={t("clearChat")}
+              title={t("clearChat")}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-60"
+            >
+              <Eraser className="h-3.5 w-3.5" />
             </button>
           )}
 
@@ -1296,7 +1326,6 @@ export function MessageThread({
       {/* Composer */}
       <MessageComposer
         conversationId={conversation.id}
-        sessionExpired={sessionInfo.expired}
         onSend={handleSend}
         onSendMedia={handleSendMedia}
         onSendInteractive={handleSendInteractive}

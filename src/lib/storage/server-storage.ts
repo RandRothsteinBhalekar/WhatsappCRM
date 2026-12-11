@@ -6,13 +6,6 @@ function mediaRoot() {
   return process.env.MEDIA_ROOT || path.join(process.cwd(), "data", "media");
 }
 
-function publicBase() {
-  return (
-    process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, "") ||
-    "http://localhost:3000"
-  );
-}
-
 export function createServerStorage(opts: {
   userId?: string | null;
   bypassRls?: boolean;
@@ -57,8 +50,13 @@ export function createServerStorage(opts: {
             };
           }
         },
+        // Relative same-origin URL — matches browser-storage and avoids
+        // ngrok absolute URLs that break enrich fetch + CSP media-src.
         getPublicUrl(objectPath: string) {
-          const url = `${publicBase()}/api/media/${bucket}/${objectPath.split("/").map(encodeURIComponent).join("/")}`;
+          const url = `/api/media/${bucket}/${objectPath
+            .split("/")
+            .map(encodeURIComponent)
+            .join("/")}`;
           return { data: { publicUrl: url } };
         },
       };

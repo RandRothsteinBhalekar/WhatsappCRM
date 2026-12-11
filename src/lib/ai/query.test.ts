@@ -1,5 +1,39 @@
 import { describe, it, expect } from 'vitest'
-import { latestUserMessage, previousAssistantMessage, recentCustomerTurns } from './query'
+import {
+  lastBotTurnProductUrls,
+  latestUserMessage,
+  previousAssistantMessage,
+  recentCustomerTurns,
+} from './query'
+
+describe('lastBotTurnProductUrls', () => {
+  it('returns the product links the bot sent since the previous customer turn', () => {
+    expect(
+      lastBotTurnProductUrls([
+        { role: 'user', content: 'Do you have comforters?' },
+        { role: 'assistant', content: 'Here is one: https://shop.example/product/a-1/' },
+        { role: 'user', content: 'Show me pink quilt covers' },
+        { role: 'assistant', content: 'Try https://shop.example/product/b-2/. Or https://shop.example/product/c-3/' },
+        { role: 'user', content: 'same colour but different pattern' },
+      ]),
+    ).toEqual(['https://shop.example/product/b-2/', 'https://shop.example/product/c-3/'])
+  })
+
+  it('stops at the previous customer turn, not earlier bot replies', () => {
+    expect(
+      lastBotTurnProductUrls([
+        { role: 'assistant', content: 'Old https://shop.example/product/old-1/' },
+        { role: 'user', content: 'hi' },
+        { role: 'user', content: 'this in king?' },
+      ]),
+    ).toEqual([])
+  })
+
+  it('returns an empty list when there is no bot turn yet', () => {
+    expect(lastBotTurnProductUrls([{ role: 'user', content: 'Hi' }])).toEqual([])
+    expect(lastBotTurnProductUrls([])).toEqual([])
+  })
+})
 
 describe('latestUserMessage', () => {
   it('returns the most recent user turn', () => {
@@ -37,6 +71,39 @@ describe('recentCustomerTurns', () => {
       'Queen size, light pink color',
       'give me link',
     ])
+  })
+})
+
+describe('recentCustomerTurns photo text', () => {
+  it('keeps the vision sentence past the short caption limit', () => {
+    const photo = `Customer sent a product photo. Caption: Can I get this quilt covers\n\n[Photo looks like: ${'burgundy botanical damask '.repeat(40)}]`
+    expect(photo.length).toBeGreaterThan(300)
+    const [turn] = recentCustomerTurns([{ role: 'user', content: photo }])
+    expect(turn).toContain('burgundy botanical damask')
+    expect(turn.length).toBeGreaterThan(300)
+  })
+
+  it('plans from an unanswered photo when the customer follows up with Hi', () => {
+    const photo =
+      'Customer sent a product photo. Caption: In this pattern do you have bed sheets\n\n[Photo looks like: Type: bedsheet set; Colour: grey-green; Pattern: white damask]'
+    const turns = recentCustomerTurns([
+      { role: 'assistant', content: 'Previous reply' },
+      { role: 'user', content: photo },
+      { role: 'user', content: 'Hi' },
+      { role: 'user', content: 'Hi' },
+    ])
+    expect(turns).toEqual([photo])
+  })
+})
+
+describe('recentCustomerTurns swipe-reply quote', () => {
+  it('keeps the quote line when a long customer message is clipped', () => {
+    const quote = '[Customer replied to: "Spring Vines 5-Piece Bedsheet Set – Ivory Bloom"]'
+    const longText = `In similar pattern do you have lavender color? ${'please reply soon '.repeat(30)}`
+    const [turn] = recentCustomerTurns([{ role: 'user', content: `${quote}\n${longText}` }])
+    expect(turn.startsWith(quote)).toBe(true)
+    expect(turn).toContain('lavender')
+    expect(turn.length).toBeLessThanOrEqual(300)
   })
 })
 

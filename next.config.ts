@@ -77,6 +77,18 @@ const nextConfig: NextConfig = {
   // Docker image can run without node_modules or the Next CLI.
   // Harmless outside Docker: `next start` keeps working as before.
   output: "standalone",
+  // The local image model loads onnxruntime-node's native binary by a computed
+  // path, which file tracing cannot see. Ship the Linux binaries (x64 and arm64)
+  // and the package JS to every server route. The other platforms' binaries
+  // are about 250 MB and are left out.
+  outputFileTracingIncludes: {
+    "/*": [
+      "./node_modules/onnxruntime-node/package.json",
+      "./node_modules/onnxruntime-node/dist/**/*",
+      "./node_modules/onnxruntime-node/bin/napi-v6/linux/**/*",
+      "./node_modules/onnxruntime-common/**/*",
+    ],
+  },
   experimental: {
     turbopackPluginRuntimeStrategy: "workerThreads",
   },
@@ -142,6 +154,18 @@ const nextConfig: NextConfig = {
       {
         source: "/api/:path*",
         headers: [{ key: "Cache-Control", value: "no-store" }],
+      },
+      // Durable chat/avatar bytes — must win over the /api no-store rule
+      // above so <audio>/<video> get Content-Length-friendly caching and
+      // can resolve duration (voice notes were stuck at 0:00).
+      {
+        source: "/api/media/:path*",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=31536000, immutable",
+          },
+        ],
       },
       {
         source: "/:path((?!_next/static|_next/image|api).*)",

@@ -22,6 +22,7 @@ interface Row {
 interface Calls {
   updates: { id: string; payload: Record<string, unknown> }[];
   rpcs: { name: string; args: Record<string, unknown> }[];
+  filters: { column: string; value: unknown }[];
 }
 
 function makeDb(rows: Row[], calls: Calls) {
@@ -40,7 +41,15 @@ function makeDb(rows: Row[], calls: Calls) {
         payload = p;
         return b;
       },
-      contains: () => Promise.resolve({ data: rows, error: null }),
+      // Strict like Postgres: `events` is text[], so `contains` (jsonb @>) is
+      // rejected. Only `overlaps` (&&) may be used to match one event.
+      contains: () => {
+        throw new Error('contains() on text[] column "events" is not valid')
+      },
+      overlaps: (column: string, value: unknown) => {
+        calls.filters.push({ column, value })
+        return Promise.resolve({ data: rows, error: null })
+      },
       then: (resolve: (v: unknown) => unknown) => {
         if (mode === 'update' && id) calls.updates.push({ id, payload });
         return resolve({ data: null, error: null });
@@ -55,7 +64,7 @@ function makeDb(rows: Row[], calls: Calls) {
   return { from, rpc } as unknown as SupabaseClient;
 }
 
-const emptyCalls = (): Calls => ({ updates: [], rpcs: [] });
+const emptyCalls = (): Calls => ({ updates: [], rpcs: [], filters: [] });
 
 beforeEach(() => {
   vi.mocked(isDeliverableUrl).mockResolvedValue(true);
@@ -86,6 +95,8 @@ describe('dispatchWebhookEvent', () => {
     expect(JSON.parse(opts.body).id).toMatch(/[0-9a-f-]{36}/);
     expect(calls.updates[0]).toMatchObject({ id: 'a', payload: { failure_count: 0 } });
     expect(calls.rpcs).toHaveLength(0);
+    // Subscribed endpoints are found by overlap with the event list.
+    expect(calls.filters).toEqual([{ column: 'events', value: ['message.received'] }]);
   });
 
   it('records an atomic failure (RPC) when the endpoint errors', async () => {

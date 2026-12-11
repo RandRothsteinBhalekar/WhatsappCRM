@@ -65,6 +65,25 @@ describe('planConversation — intents', () => {
     expect(planConversation(['Show me some products with mixed colors']).intent).toBe('browse')
   })
 
+  it('browses design-list questions, including the typo "difference designs"', () => {
+    const designs = ['Blossom Haven', ...DESIGNS]
+    const plan = planConversation(
+      ['Do you have comforters?', 'What difference designs do you have ?'],
+      { designs },
+    )
+    expect(plan.intent).toBe('browse')
+    expect(plan.designs).toEqual([])
+    expect(plan.types).toEqual([])
+    expect(plan.colors).toEqual([])
+    expect(plan.sizeSlugs).toEqual([])
+  })
+
+  it('still searches when a design-list question names a design', () => {
+    const plan = planConversation(['What designs does Heritage Motif come in?'], { designs: DESIGNS })
+    expect(plan.intent).toBe('search')
+    expect(plan.designs).toEqual(['Heritage Motif'])
+  })
+
   it('lists sizes', () => {
     expect(planConversation(['What sizes do you have?']).intent).toBe('sizes')
   })
@@ -114,6 +133,39 @@ describe('planConversation — catalogue vocabulary', () => {
     expect(plan.colors).toEqual([])
   })
 
+  it('takes the design from a swipe-reply quote but asks only for the typed colour', () => {
+    // "Ivory" is the quoted product's colourway, not what the customer now asks for.
+    const turn =
+      '[Customer replied to: "Spring Vines 5-Piece Bedsheet Set – Ivory Bloom"]\nIn similar pattern do you have lavender color?'
+    const plan = planConversation([turn], { designs: ['Spring Vines', ...DESIGNS] })
+    expect(plan.designs).toEqual(['Spring Vines'])
+    expect(plan.colors).toEqual(['purple'])
+  })
+
+  it('keeps a swipe-reply quote out of the size and type words', () => {
+    const turn =
+      '[Customer replied to: "Spring Vines 5-Piece Bedsheet Set – Ivory Bloom"]\nDo you have it in queen?'
+    const plan = planConversation([turn], { designs: ['Spring Vines'] })
+    expect(plan.sizeSlugs).toEqual(['queen'])
+    expect(plan.types).toEqual([])
+  })
+
+  it('drops an earlier photo when the customer swipe-replies to a product', () => {
+    const photo =
+      'Customer sent a product photo. Caption: In this color and pattern?\n\n' +
+      '[Photo looks like: Type: quilt cover set; Colour: green; Pattern: damask]\n' +
+      '[Closest catalogue match: Heritage Motif 7-Piece Set – Sage Green]'
+    const quote =
+      '[Customer replied to: "Botanic Bloom 5-Piece Bedsheet Set – Garden Mist"]\nNeed in lavender color?'
+    const plan = planConversation([photo, quote], {
+      designs: ['Heritage Motif', 'Botanic Bloom'],
+    })
+    expect(plan.photo).toBeNull()
+    expect(plan.designs).toEqual(['Botanic Bloom'])
+    expect(plan.colors).toEqual(['purple'])
+    expect(plan.intent).toBe('search')
+  })
+
   it('maps quilt covers, comforters and sheets', () => {
     expect(planConversation(['blue quilt covers']).types).toEqual(['quilt_cover'])
     expect(planConversation(['queen comforter'])).toMatchObject({
@@ -127,11 +179,200 @@ describe('planConversation — catalogue vocabulary', () => {
     expect(planConversation(['7 piece set in queen'])).toMatchObject({ pieces: 7, sizeSlugs: ['queen'] })
   })
 
+  it('keeps a piece count the customer wrote and drops one that was only in an older photo', () => {
+    const plan = planConversation([
+      'Customer sent a product photo. Caption: bed sheets\n\n' +
+        '[Photo looks like: This is a 5-piece cotton set.]',
+      'Customer sent a product photo. Caption: Can I get this 3 piece quilt cover\n\n' +
+        '[Photo looks like: A maroon quilt cover.]',
+    ])
+    expect(plan.pieces).toBe(3)
+    expect(plan.types).toEqual(['quilt_cover'])
+  })
+
+  it('does not treat a size guessed inside the photo description as the requested size', () => {
+    const plan = planConversation([
+      'Customer sent a product photo. Caption: Can I get this pattern and color bed sheets\n\n' +
+        '[Photo looks like: This is a 5-piece cotton 3D bedding set featuring a cream base with a dense floral pattern in shades of orange, red, and yellow, shown styled on a double-sized bed.]',
+    ])
+    expect(plan.sizeSlugs).toEqual([])
+    expect(plan.pieces).toBeNull()
+    expect(plan.types).toEqual(['sheet_set'])
+    expect(plan.colors).toContain('orange')
+  })
+
+  it('reads a size printed in the photo title and replaces an older size', () => {
+    const plan = planConversation([
+      'PP of bet sheets of queen size',
+      '3 piece',
+      'Customer sent a product photo. Caption: Can I get this quilt covers\n\n' +
+        '[Photo looks like: 100% Cotton King Quilt Cover / Herbarium Bloom 3-Piece Quilt Cover Set. Deep maroon ground with a white botanical print.]',
+    ])
+    expect(plan.sizeSlugs).toEqual(['king'])
+    expect(plan.types).toEqual(['quilt_cover'])
+    expect(plan.colors).toEqual(['red'])
+    expect(plan.pieces).toBeNull()
+    expect(plan.designs).toEqual([])
+  })
+
+  it('keeps a size the customer wrote in the caption', () => {
+    const plan = planConversation([
+      'Customer sent a product photo. Caption: queen size please\n\n' +
+        '[Photo looks like: shown styled on a double-sized bed.]',
+    ])
+    expect(plan.sizeSlugs).toEqual(['queen'])
+  })
+
+  it('still reads a size from a message that is not a photo description', () => {
+    expect(planConversation(['king size bed sheets'])).toMatchObject({
+      sizeSlugs: ['king'],
+      types: ['sheet_set'],
+    })
+  })
+
+  it('treats a white botanical print on a burgundy quilt as a red quilt cover', () => {
+    const plan = planConversation([
+      'Customer sent a product photo. Caption: Can I get this quilt covers\n\n' +
+        '[Photo looks like: A quilt cover set with two matching pillowcases. The fabric is a deep burgundy or maroon with a repeating white botanical damask print.]',
+    ])
+    expect(plan.types).toEqual(['quilt_cover'])
+    expect(plan.colors).toEqual(['red'])
+    expect(plan.sizeSlugs).toEqual([])
+  })
+
+  it('does not switch to intent sizes when vision says no size information is visible', () => {
+    const plan = planConversation([
+      'Customer sent a product photo. Caption: In this pattern do you have bed sheets\n\n' +
+        '[Photo looks like: This bedding textile features a classic white damask pattern on a solid grey-green ground. No product title, heading, or size information is visible in the image.]',
+    ])
+    expect(plan.intent).toBe('search')
+    expect(plan.types).toEqual(['sheet_set'])
+    expect(plan.photo?.colors).toEqual(['green'])
+    expect(plan.photo?.patterns).toContain('ornamental')
+  })
+
+  it('resets earlier size and piece filters when a new product photo arrives', () => {
+    const plan = planConversation([
+      'PP of bet sheets of queen size',
+      '3 piece',
+      'Customer sent a product photo. Caption: Can I get this quilt covers\n\n' +
+        '[Photo looks like: Title: 100% Cotton King Quilt Cover; Type: quilt cover set; Colour: maroon; Pattern: white botanical]',
+      'Customer sent a product photo. Caption: In this pattern do you have bed sheets\n\n' +
+        '[Photo looks like: Type: bedsheet set; Colour: grey-green; Pattern: white damask]',
+    ])
+    expect(plan.intent).toBe('search')
+    expect(plan.sizeSlugs).toEqual([])
+    expect(plan.pieces).toBeNull()
+    expect(plan.types).toEqual(['sheet_set'])
+    expect(plan.photo).toEqual({ colors: ['green'], patterns: ['ornamental'] })
+  })
+
   it('maps customer colour words to families', () => {
     expect(planConversation(['navy sheets']).colors).toEqual(['blue'])
     expect(planConversation(['purple bed sheets in super king'])).toMatchObject({
       colors: ['purple'],
       sizeSlugs: ['super-king'],
     })
+  })
+})
+
+describe('planConversation — relations to an anchor product', () => {
+  const BLUSH = '[Customer replied to: "Pebble Sketch 3-Piece Quilt Cover Set – Blush Veil (Double, pink)"]'
+  const BLUSH_QUOTE = 'Pebble Sketch 3-Piece Quilt Cover Set – Blush Veil (Double, pink)'
+
+  it('reads "same colour, different pattern" on a quote as other_design keeping the colour', () => {
+    const plan = planConversation([`${BLUSH}\nI want same color but different pattern`], {
+      designs: ['Pebble Sketch'],
+    })
+    expect(plan.intent).toBe('search')
+    expect(plan.relation).toEqual({ kind: 'other_design', keepColor: true })
+    expect(plan.anchorRef).toBe(BLUSH_QUOTE)
+    // The quoted design is the anchor, not a filter; no colour list.
+    expect(plan.designs).toEqual([])
+    expect(plan.colors).toEqual([])
+  })
+
+  it('does not treat the quoted product as a colour question', () => {
+    const plan = planConversation([`${BLUSH}\nI want same color but different pattern`])
+    expect(plan.intent).not.toBe('colors')
+  })
+
+  it('reads "different pattern" alone as other_design with any colour', () => {
+    const plan = planConversation([`${BLUSH}\nDo you have a different pattern?`])
+    expect(plan.relation).toEqual({ kind: 'other_design', keepColor: false })
+  })
+
+  it('carries the quote anchor to a later turn that says "same pattern, different color"', () => {
+    const plan = planConversation([
+      `${BLUSH}\nI want same color but different pattern`,
+      'Sorry I want the same pattern but different color',
+    ])
+    expect(plan.relation).toEqual({ kind: 'other_color', keepColor: false })
+    expect(plan.anchorRef).toBe(BLUSH_QUOTE)
+    expect(plan.intent).toBe('search')
+  })
+
+  it('reads "same pattern but different color" with no quote and no earlier anchor as a relation to the last product', () => {
+    const plan = planConversation(['Sorry I want the same pattern but different color'])
+    expect(plan.relation).toEqual({ kind: 'other_color', keepColor: false })
+    expect(plan.anchorRef).toBeNull()
+  })
+
+  it('reads "other colours of this" with a quote as other_color', () => {
+    const plan = planConversation([`${BLUSH}\nother colours of this?`])
+    expect(plan.relation?.kind).toBe('other_color')
+    expect(plan.intent).toBe('search')
+  })
+
+  it('reads "do you have this in king?" as other_size and keeps the size, not the design', () => {
+    const plan = planConversation([`${BLUSH}\nDo you have this in king?`], {
+      designs: ['Pebble Sketch'],
+    })
+    expect(plan.relation).toEqual({ kind: 'other_size', keepColor: false })
+    expect(plan.sizeSlugs).toEqual(['king'])
+    expect(plan.designs).toEqual([])
+  })
+
+  it('does not make "in king" a relation without a product to point at', () => {
+    const plan = planConversation(['Do you have comforters in king?'])
+    expect(plan.relation).toBeNull()
+    expect(plan.anchorRef).toBeNull()
+    expect(plan.sizeSlugs).toEqual(['king'])
+  })
+
+  it('reads "anything similar?" and "anything cheaper?" as relations on the anchor', () => {
+    expect(planConversation([`${BLUSH}\nanything similar?`]).relation).toEqual({
+      kind: 'similar',
+      keepColor: false,
+    })
+    expect(planConversation([`${BLUSH}\nanything cheaper?`]).relation).toEqual({
+      kind: 'cheaper',
+      keepColor: false,
+    })
+  })
+
+  it('keeps "in similar pattern" as a pattern filter, not a similar-product search', () => {
+    expect(planConversation([`${BLUSH}\nIn similar pattern do you have lavender color?`]).relation).toBeFalsy()
+  })
+
+  it('does not turn a design-list question into a relation when there is no anchor', () => {
+    const plan = planConversation(['What difference designs do you have ?'])
+    expect(plan.intent).toBe('browse')
+    expect(plan.relation).toBeFalsy()
+  })
+
+  it('does not treat a new design list after a relation as the anchor when a browse resets it', () => {
+    const plan = planConversation([
+      `${BLUSH}\nI want same color but different pattern`,
+      'What designs do you have?',
+      'what about the same colour',
+    ])
+    // The browse question starts a new topic, so the old quote is not the anchor.
+    expect(plan.anchorRef).toBeNull()
+  })
+
+  it('leaves order and photo turns alone', () => {
+    expect(planConversation([`${BLUSH}\nok I want to place order`]).intent).toBe('order')
+    expect(planConversation([`${BLUSH}\nOk looks good need to place order`]).relation).toBeFalsy()
   })
 })

@@ -58,7 +58,7 @@ export function parseSelect(columns: string): { root: string[]; embeds: Embed[] 
   const root: string[] = [];
 
   for (const part of splitSelectParts(columns)) {
-    const aliased = part.match(/^(\w+):(\w+)\((.*)\)$/s);
+    const aliased = part.match(/^(\w+):(\w+)\(([\s\S]*)\)$/);
     if (aliased) {
       embeds.push({
         alias: aliased[1],
@@ -68,7 +68,7 @@ export function parseSelect(columns: string): { root: string[]; embeds: Embed[] 
       continue;
     }
     // Has-many / nested resource form: relation(columns)
-    const nested = part.match(/^(\w+)\((.*)\)$/s);
+    const nested = part.match(/^(\w+)\(([\s\S]*)\)$/);
     if (nested) {
       embeds.push({
         alias: nested[1],

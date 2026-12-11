@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { fixtureSnapshot } from './catalogue-fixtures'
+import { buildSnapshot } from './catalogue'
+import { fixtureProduct, fixtureSnapshot } from './catalogue-fixtures'
 import { planConversation } from './query-planner'
 import { formatCatalogueExcerpt, selectFromCatalogue } from './retrieve-products'
 
@@ -130,7 +131,7 @@ describe('selectFromCatalogue — order', () => {
 })
 
 describe('formatCatalogueExcerpt', () => {
-  it('includes type, size, colour, price, stock and link', () => {
+  it('includes type, size, colour, price, stock, link and image', () => {
     const line = formatCatalogueExcerpt(snap.items[0])
     expect(line).toContain('Quilt cover set')
     expect(line).toContain('Size: Queen')
@@ -138,5 +139,60 @@ describe('formatCatalogueExcerpt', () => {
     expect(line).toContain('$89.00 AUD')
     expect(line).toContain('In stock')
     expect(line).toContain('https://shop.example/product/')
+    expect(line).toContain(`Image: ${snap.items[0].imageUrl}`)
+  })
+
+  it('omits Image when imageUrl is missing', () => {
+    const line = formatCatalogueExcerpt({ ...snap.items[0], imageUrl: null })
+    expect(line).not.toContain('Image:')
+  })
+})
+
+const AUTUMN_PHOTO =
+  'Customer sent a product photo. Caption: Can I get this pattern and color bed sheets\n\n' +
+  '[Photo looks like: This is a 5-piece cotton 3D bedding set featuring a cream base with a dense floral pattern in shades of orange, red, and yellow, shown styled on a double-sized bed.]'
+
+describe('selectFromCatalogue — product photo', () => {
+  const photoSnap = buildSnapshot('https://bajajhomeandliving.com.au', [
+    {
+      ...fixtureProduct(
+        1452,
+        'Autumn Petals 5-Piece Cotton 3D Set – Autumn Glow',
+        'queen',
+        119,
+      ),
+      permalink: 'https://bajajhomeandliving.com.au/product/autumn-petals-cotton-bedsheet-set/',
+      sku: 'L1-PC-AP-AG-QN-5P',
+      blurb:
+        '3D digital print artistry: High-definition autumn florals in burnt orange, golden yellow, and earthy beige',
+    },
+    {
+      ...fixtureProduct(2000, 'Meadow Line 5-Piece Cotton 3D Set – Crisp White', 'queen', 119),
+      blurb: 'Plain crisp cotton with a simple woven stripe',
+    },
+    fixtureProduct(3704, 'Pastel Meadow Spritz 4-Piece Set – Blossom Green', 'double', 69),
+    fixtureProduct(3705, 'Coquette Rose Spritz 4-Piece Set – Olive Blush', 'double', 69),
+  ])
+
+  const selectPhoto = (turns: string[]) =>
+    selectFromCatalogue(
+      photoSnap.items,
+      planConversation(turns, { designs: photoSnap.designs }),
+      { customerTurns: turns },
+    )
+
+  it('returns Autumn Petals first for the orange floral photo, not the Double sets', () => {
+    const res = selectPhoto([AUTUMN_PHOTO])
+    expect(res.match).toBe('exact')
+    expect(res.items[0]?.permalink).toContain('autumn-petals-cotton-bedsheet-set')
+    expect(res.items[0]?.sizeSlug).toBe('queen')
+    expect(res.facts.join('\n')).toMatch(/Closest match \(same colour and pattern\): Autumn Petals/i)
+  })
+
+  it('does not offer the Queen-only set when the customer asked for double', () => {
+    const res = selectPhoto(['double size bed sheets'])
+    expect(res.items.length).toBeGreaterThan(0)
+    expect(res.items.every((item) => item.sizeSlug === 'double')).toBe(true)
+    expect(res.items.some((item) => item.permalink.includes('autumn-petals'))).toBe(false)
   })
 })

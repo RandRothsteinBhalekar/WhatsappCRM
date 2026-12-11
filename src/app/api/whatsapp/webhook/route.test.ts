@@ -204,6 +204,10 @@ vi.mock('@/lib/automations/admin-client', () => ({
                   }),
               }
             },
+            // Photo/audio enrichment writes the match line back onto the row.
+            update: () => ({
+              eq: () => Promise.resolve({ error: null }),
+            }),
           }
         default:
           throw new Error(`unexpected table: ${table}`)
@@ -564,6 +568,18 @@ describe('inbound webhook: inbound media is mirrored (#466)', () => {
 
     expect(h.state.upsertCalls[0].row).toMatchObject({
       media_url: '/api/whatsapp/media/1234567890123456',
+    })
+  })
+
+  it('keeps the proxy URL when Meta media lookup fails, not Photo unavailable', async () => {
+    mockGetMediaUrl.mockRejectedValueOnce(new Error('Media fetch failed: 401'))
+
+    await runWebhook(IMAGE_MESSAGE)
+
+    expect(h.state.upsertCalls[0].row).toMatchObject({
+      media_url: '/api/whatsapp/media/1234567890123456',
+      media_type: 'image/jpeg',
+      content_text: expect.stringContaining('hi'),
     })
   })
 

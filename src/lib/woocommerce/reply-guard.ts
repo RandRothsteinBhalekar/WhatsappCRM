@@ -190,15 +190,33 @@ export function guardProductReply(args: {
 
   const linkable =
     (retrieval.plan.intent === 'search' || retrieval.plan.intent === 'browse') &&
-    retrieval.match !== 'none' &&
-    retrieval.items.length > 0
+    retrieval.items.length > 0 &&
+    (retrieval.match !== 'none' || stripped.known === 0)
+
+  const FALSE_MISS_RE =
+    /\b(?:don['’]?t|do not)\s+have\b|\bwe do not stock\b|\bno exact match\b/i
+
+  // An exact catalogue hit should not open with a false "we don't have that"
+  // sentence, whether or not the model remembered to include links.
+  let finalText = stripped.text
+  if (retrieval.match === 'exact' && retrieval.items.length > 0 && FALSE_MISS_RE.test(finalText)) {
+    const cleaned = finalText
+      .replace(/^[^\n.!?]*(?:don['’]?t|do not)\s+have[^\n.!?]*[.!?]?\s*[\p{Extended_Pictographic}\uFE0F]*\s*/iu, '')
+      .trim()
+    finalText = cleaned || retrieval.headline || 'Here is a match from our store:'
+  }
+
   if (linkable && stripped.known === 0) {
     const links = retrieval.items
       .slice(0, 3)
       .map((i) => `• ${productLine(i)}`)
       .join('\n')
-    return { action: 'send', text: `${stripped.text}\n\n${links}` }
+    const lead =
+      retrieval.match === 'exact' && FALSE_MISS_RE.test(finalText)
+        ? retrieval.headline || 'Here is a match from our store:'
+        : finalText
+    return { action: 'send', text: `${lead}\n\n${links}` }
   }
 
-  return { action: 'send', text: stripped.text }
+  return { action: 'send', text: finalText }
 }

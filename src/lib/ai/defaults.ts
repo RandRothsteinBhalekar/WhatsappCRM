@@ -24,6 +24,58 @@ export const AI_PROVIDER_DEFAULT_MODEL: Record<AiProvider, string> = {
  */
 export const HANDOFF_SENTINEL = '[[HANDOFF]]'
 
+/**
+ * Auto-reply sentinel to enroll a contact on a restock waitlist for a
+ * known WooCommerce product id. Parsed/stripped before the reply is sent.
+ * Example: `[[WAITLIST:12345]]`
+ */
+export const WAITLIST_SENTINEL_RE = /\[\[WAITLIST:(\d+)\]\]/gi
+
+export function parseWaitlistProductIds(raw: string): {
+  text: string
+  productIds: number[]
+} {
+  const productIds: number[] = []
+  const text = raw
+    .replace(WAITLIST_SENTINEL_RE, (_m, id: string) => {
+      const n = Number(id)
+      if (Number.isFinite(n) && n > 0) productIds.push(n)
+      return ''
+    })
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  return { text, productIds: [...new Set(productIds)] }
+}
+
+/**
+ * Auto-reply sentinel to send a product image over WhatsApp for a known
+ * WooCommerce product id. Parsed/stripped before the reply is sent.
+ * Example: `[[IMAGE:12345]]`
+ */
+export const IMAGE_SENTINEL_RE = /\[\[IMAGE:(\d+)\]\]/gi
+
+/** Max product images the auto-reply bot will send in one turn. */
+export const MAX_IMAGE_PRODUCTS = 3
+
+export function parseImageProductIds(raw: string): {
+  text: string
+  productIds: number[]
+} {
+  const productIds: number[] = []
+  const text = raw
+    .replace(IMAGE_SENTINEL_RE, (_m, id: string) => {
+      const n = Number(id)
+      if (Number.isFinite(n) && n > 0) productIds.push(n)
+      return ''
+    })
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  return {
+    text,
+    productIds: [...new Set(productIds)].slice(0, MAX_IMAGE_PRODUCTS),
+  }
+}
+
 /** Cap on generated reply length — keeps WhatsApp replies short and
  *  bounds token spend on the caller's own key. */
 export const MAX_OUTPUT_TOKENS = 1024
@@ -83,6 +135,22 @@ export function buildSystemPrompt(args: {
     parts.push(
       `You are replying automatically with no human in the loop. If you cannot confidently and safely help — the customer explicitly asks for a human, is upset or complaining, or the request needs information you do not have — reply with exactly ${HANDOFF_SENTINEL} and nothing else. A human agent will then take over. Prefer handing off over guessing.`,
     )
+    parts.push(
+      'Restock waitlist: when the customer asks to be notified when an out-of-stock product is back, and you know that product\'s numeric id from the live catalogue rows (shown as id:NNNN), include [[WAITLIST:NNNN]] anywhere in your reply (it is stripped before send). Confirm you will notify them. Only emit WAITLIST for a real catalogue id that is out of stock. Do not invent ids.',
+    )
+    parts.push(
+      'Product photos: when the customer message says they sent a product photo, or includes "[Photo looks like: …]", treat that as the visual description you have. ' +
+        'Never say you cannot see / cannot view the photo or attachment. ' +
+        'A "[Closest catalogue match: …]" line means those products were matched to the photo by comparing the images themselves: lead with them, best first, as "This looks like our …". ' +
+        'When Catalogue facts list a "Closest match to the photo (visual comparison)" or a "Closest match (same colour and pattern)", present it first as "This looks like our …" with its name, price, available sizes, and exact permalink, then briefly offer any "Same colour, other patterns" or "Same pattern, similar colours" alternatives. ' +
+        'Ask which size they need if they did not state one. ' +
+        'Only say we do not have a product when the Catalogue facts explicitly say there is no match; never claim stock or lack of stock when no Live product catalogue rows are provided for this turn.',
+    )
+    parts.push(
+      'Sending product images: when the customer asks for pictures, photos, designs, or to see how a product looks, and a live-catalogue row lists an Image URL, include [[IMAGE:NNNN]] for each recommended product (max 3). ' +
+        'Markers are stripped before send and the CRM attaches the real image. Still include name, price, and exact permalink in the text. ' +
+        'Only emit IMAGE for real catalogue ids that list an Image URL. Never invent ids. Never say you cannot send, share, or attach images.',
+    )
     if (ordering) {
       parts.push(
         'Exception: a handoff is wrong when the customer wants to buy. Confirm the product, send the checkout link from the catalogue facts (it adds the item to checkout), and ask for their full name and delivery address. Payment happens on that page — never ask for card details.',
@@ -113,7 +181,7 @@ export function buildSystemPrompt(args: {
         : "If the customer needs something these rows and facts cannot answer, don't invent products — say you'll check and follow up"
     parts.push(
       'Live product catalogue — current products from the business WooCommerce store, retrieved for this question. ' +
-        'These rows are live: name, type, size, colour, price, stock, and permalink. ' +
+        'These rows are live: id, name, type, size, colour, price, stock, sku (when present), permalink, and Image URL (when present). ' +
         'When you recommend a product you MUST include its name, its price, and its exact permalink URL from these rows. Never write a URL that is not listed here. ' +
         'Recommend only rows that fit what the customer asked for; if just one or two fit, show just those rather than padding with unrelated rows, and never add notes or corrections addressed to yourself. ' +
         'Never say you cannot share product links, cannot check the website, or cannot verify inventory — this catalogue is the current stock and pricing. ' +

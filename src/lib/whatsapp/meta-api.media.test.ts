@@ -77,3 +77,41 @@ describe("sendMediaMessage — payload shape", () => {
     ).rejects.toThrow(/requires a link/);
   });
 });
+
+describe("sendMediaMessage — link encoding", () => {
+  beforeEach(() => {
+    captured = null;
+    vi.stubGlobal("fetch", okFetch());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("percent-encodes a raw en dash in the filename", async () => {
+    await sendMediaMessage({
+      ...BASE,
+      kind: "image",
+      link: "https://bajajhomeandliving.com.au/wp-content/uploads/2025/09/Olive-Grove-Comforter-–-Meadow-Green-1.png",
+    });
+    expect(captured?.image?.link).toBe(
+      "https://bajajhomeandliving.com.au/wp-content/uploads/2025/09/Olive-Grove-Comforter-%E2%80%93-Meadow-Green-1.png",
+    );
+  });
+
+  it("leaves an already-encoded URL unchanged", async () => {
+    const encoded =
+      "https://bajajhomeandliving.com.au/wp-content/uploads/2025/09/Olive-Grove-Comforter-%E2%80%93-Meadow-Green-1.png";
+    await sendMediaMessage({ ...BASE, kind: "image", link: encoded });
+    expect(captured?.image?.link).toBe(encoded);
+    expect(String(captured?.image?.link)).not.toContain("%25");
+  });
+
+  it("turns a space into %20", async () => {
+    await sendMediaMessage({
+      ...BASE,
+      kind: "image",
+      link: "https://cdn.example.com/My Product 1.jpg",
+    });
+    expect(captured?.image?.link).toBe("https://cdn.example.com/My%20Product%201.jpg");
+  });
+});

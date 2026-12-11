@@ -8,9 +8,24 @@ import {
 
 type Row = Record<string, unknown>
 
+/**
+ * In-memory stand-in for the subset of the query builder the status sync
+ * uses. It mirrors the real builder's limits: no embedded joins (`!inner`,
+ * `table(...)` in a select list) and no dotted filter columns. Tenancy lives
+ * on `conversations`, so tests must model it there, the way the database
+ * does, rather than putting `account_id` on a message row.
+ */
 function fakeDb(tables: Record<string, Row[]>) {
-  const columnOf = (column: string) =>
-    column === 'conversations.account_id' ? 'account_id' : column
+  function assertPlainSelect(columns: string) {
+    if (/[!()]/.test(columns)) {
+      throw new Error(`fake db: embedded select not supported: ${columns}`)
+    }
+  }
+  function assertPlainColumn(column: string) {
+    if (column.includes('.')) {
+      throw new Error(`fake db: dotted column not supported: ${column}`)
+    }
+  }
 
   function query(table: string) {
     const filters: ((row: Row) => boolean)[] = []
@@ -19,7 +34,8 @@ function fakeDb(tables: Record<string, Row[]>) {
     const matching = () => rows().filter((row) => filters.every((f) => f(row)))
 
     const builder = {
-      select() {
+      select(columns = '*') {
+        assertPlainSelect(columns)
         return builder
       },
       update(patch: Row) {
@@ -37,19 +53,26 @@ function fakeDb(tables: Record<string, Row[]>) {
         return Promise.resolve({ error: null })
       },
       eq(column: string, value: unknown) {
-        filters.push((row) => row[columnOf(column)] === value)
+        assertPlainColumn(column)
+        filters.push((row) => row[column] === value)
         return builder
       },
       neq(column: string, value: unknown) {
-        filters.push((row) => row[columnOf(column)] !== value)
+        assertPlainColumn(column)
+        filters.push((row) => row[column] !== value)
         return builder
       },
       in(column: string, values: unknown[]) {
-        filters.push((row) => values.includes(row[columnOf(column)]))
+        assertPlainColumn(column)
+        filters.push((row) => values.includes(row[column]))
         return builder
       },
       lt(column: string, value: string) {
+        assertPlainColumn(column)
         filters.push((row) => String(row[column]) < value)
+        return builder
+      },
+      limit() {
         return builder
       },
       then(resolve: (result: { data: Row[]; error: null }) => unknown) {
@@ -73,34 +96,47 @@ const status = (overrides: Partial<IncomingMessageStatus> = {}): IncomingMessage
   ...overrides,
 })
 
+/** A `messages` row. Real rows carry no account_id; the conversation does. */
 function message(overrides: Row = {}): Row {
   return {
     id: 'm1',
     conversation_id: 'c1',
-    account_id: 'acc-1',
     message_id: 'wamid.1',
     status: 'sent',
     ...overrides,
   }
 }
 
+/** A `conversations` row: the account that owns the thread. */
+function conversation(overrides: Row = {}): Row {
+  return { id: 'c1', account_id: 'acc-1', ...overrides }
+}
+
 describe('applyMessageStatus', () => {
   it('advances the row and reports it', async () => {
-    const tables = { messages: [message()] }
+    const tables = { messages: [message()], conversations: [conversation()] }
     const advanced = await applyMessageStatus(fakeDb(tables), 'acc-1', status())
-    expect(advanced).toEqual([{ id: 'm1', conversation_id: 'c1', account_id: 'acc-1', message_id: 'wamid.1', status: 'delivered' }])
+    expect(advanced).toEqual([
+      expect.objectContaining({ id: 'm1', conversation_id: 'c1', status: 'delivered' }),
+    ])
     expect(tables.messages[0].status).toBe('delivered')
   })
 
   it('ignores a delivered that arrives after read', async () => {
-    const tables = { messages: [message({ status: 'read' })] }
+    const tables = {
+      messages: [message({ status: 'read' })],
+      conversations: [conversation()],
+    }
     const advanced = await applyMessageStatus(fakeDb(tables), 'acc-1', status())
     expect(advanced).toEqual([])
     expect(tables.messages[0].status).toBe('read')
   })
 
   it('ignores a failed that arrives after read, keeping error columns empty', async () => {
-    const tables = { messages: [message({ status: 'read' })] }
+    const tables = {
+      messages: [message({ status: 'read' })],
+      conversations: [conversation()],
+    }
     await applyMessageStatus(
       fakeDb(tables),
       'acc-1',
@@ -111,7 +147,7 @@ describe('applyMessageStatus', () => {
   })
 
   it('stores the failure reason alongside a valid failed status', async () => {
-    const tables = { messages: [message()] }
+    const tables = { messages: [message()], conversations: [conversation()] }
     await applyMessageStatus(
       fakeDb(tables),
       'acc-1',
@@ -127,15 +163,26 @@ describe('applyMessageStatus', () => {
 
   it('never touches the same wamid in another account', async () => {
     const tables = {
-      messages: [message(), message({ id: 'm2', conversation_id: 'c2', account_id: 'acc-2' })],
+      messages: [message(), message({ id: 'm2', conversation_id: 'c2' })],
+      conversations: [conversation(), conversation({ id: 'c2', account_id: 'acc-2' })],
     }
     await applyMessageStatus(fakeDb(tables), 'acc-1', status({ status: 'read' }))
     expect(tables.messages[0].status).toBe('read')
     expect(tables.messages[1].status).toBe('sent')
   })
 
+  it('advances rows in the account across several of its conversations', async () => {
+    const tables = {
+      messages: [message(), message({ id: 'm2', conversation_id: 'c2' })],
+      conversations: [conversation(), conversation({ id: 'c2' })],
+    }
+    const advanced = await applyMessageStatus(fakeDb(tables), 'acc-1', status({ status: 'read' }))
+    expect(advanced.map((r) => r.id).sort()).toEqual(['m1', 'm2'])
+    expect(tables.messages.map((r) => r.status)).toEqual(['read', 'read'])
+  })
+
   it('parks a status whose message row does not exist yet', async () => {
-    const tables: Record<string, Row[]> = { messages: [] }
+    const tables: Record<string, Row[]> = { messages: [], conversations: [] }
     const advanced = await applyMessageStatus(fakeDb(tables), 'acc-1', status({ status: 'failed' }))
     expect(advanced).toEqual([])
     expect(tables.pending_message_statuses).toEqual([
@@ -146,6 +193,7 @@ describe('applyMessageStatus', () => {
   it('prunes parked statuses older than a day', async () => {
     const tables: Record<string, Row[]> = {
       messages: [],
+      conversations: [],
       pending_message_statuses: [
         { account_id: 'acc-1', wamid: 'wamid.old', status: 'sent', created_at: '2000-01-01T00:00:00.000Z' },
       ],
@@ -155,7 +203,7 @@ describe('applyMessageStatus', () => {
   })
 
   it('drops statuses outside the messages CHECK constraint', async () => {
-    const tables: Record<string, Row[]> = { messages: [] }
+    const tables: Record<string, Row[]> = { messages: [], conversations: [] }
     await applyMessageStatus(fakeDb(tables), 'acc-1', status({ status: 'deleted' }))
     expect(tables.pending_message_statuses).toBeUndefined()
   })
@@ -165,6 +213,7 @@ describe('applyPendingMessageStatuses', () => {
   it('applies a parked failure once the row is inserted, then clears it', async () => {
     const tables: Record<string, Row[]> = {
       messages: [message()],
+      conversations: [conversation()],
       pending_message_statuses: [
         { account_id: 'acc-1', wamid: 'wamid.1', status: 'failed', error_code: 131026, error_title: 'Undeliverable', error_details: null },
       ],
@@ -177,6 +226,7 @@ describe('applyPendingMessageStatuses', () => {
   it('folds several parked statuses forward-only', async () => {
     const tables: Record<string, Row[]> = {
       messages: [message()],
+      conversations: [conversation()],
       pending_message_statuses: [
         { account_id: 'acc-1', wamid: 'wamid.1', status: 'read', error_code: null },
         { account_id: 'acc-1', wamid: 'wamid.1', status: 'delivered', error_code: null },
@@ -189,6 +239,7 @@ describe('applyPendingMessageStatuses', () => {
   it('leaves another account’s parked status alone', async () => {
     const tables: Record<string, Row[]> = {
       messages: [message()],
+      conversations: [conversation()],
       pending_message_statuses: [{ account_id: 'acc-2', wamid: 'wamid.1', status: 'read', error_code: null }],
     }
     await applyPendingMessageStatuses(fakeDb(tables), 'acc-1', 'wamid.1')

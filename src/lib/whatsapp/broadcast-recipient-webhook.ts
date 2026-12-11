@@ -72,25 +72,48 @@ export function isReplyAttributable(
   return now.getTime() - sentAt <= BROADCAST_REPLY_WINDOW_MS;
 }
 
+/** How many of the contact's newest recipient rows to check for the account. */
+const REPLY_LOOKUP_ROWS = 20;
+
 export async function flagBroadcastReply(
   db: SupabaseClient,
   accountId: string,
   contactId: string,
   now: Date = new Date()
 ): Promise<RecipientStatusOutcome> {
+  // Two plain queries. The local query builder has no `!inner` joins, so the
+  // account scope is read from `broadcasts` directly.
   const { data: rows, error } = await db
     .from('broadcast_recipients')
-    .select('id, status, sent_at, broadcasts!inner(account_id)')
+    .select('id, status, sent_at, broadcast_id')
     .eq('contact_id', contactId)
-    .eq('broadcasts.account_id', accountId)
     .order('created_at', { ascending: false })
-    .limit(1);
+    .limit(REPLY_LOOKUP_ROWS);
 
   if (error) {
     console.error('Error fetching latest broadcast recipient:', error);
     return 'error';
   }
-  const latest = (rows?.[0] ?? null) as LatestBroadcastRecipient | null;
+  const recent = (rows ?? []) as (LatestBroadcastRecipient & { broadcast_id: string | null })[];
+  const broadcastIds = [
+    ...new Set(recent.map((row) => row.broadcast_id).filter((id): id is string => !!id)),
+  ];
+  if (broadcastIds.length === 0) return 'skipped';
+
+  const { data: owned, error: ownedError } = await db
+    .from('broadcasts')
+    .select('id')
+    .eq('account_id', accountId)
+    .in('id', broadcastIds);
+
+  if (ownedError) {
+    console.error('Error checking broadcasts for the account:', ownedError);
+    return 'error';
+  }
+  const inAccount = new Set(((owned ?? []) as { id: string }[]).map((b) => b.id));
+  // The newest recipient row in this account. An older broadcast is never
+  // walked back to once the newest one has been handled.
+  const latest = recent.find((row) => row.broadcast_id != null && inAccount.has(row.broadcast_id)) ?? null;
   if (!latest || !isReplyAttributable(latest, now)) return 'skipped';
 
   const { data: updated, error: updateError } = await db

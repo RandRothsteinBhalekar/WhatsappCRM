@@ -17,10 +17,14 @@ export interface GenerateArgs {
   systemPrompt: string
   /** Recent conversation turns, oldest first. */
   messages: ChatMessage[]
+  /** Override max provider rate-limit wait (ms). Auto-reply allows up to 40s. */
+  maxRateLimitWaitMs?: number
 }
 
 /** Longest provider-suggested wait we will sit out before one retry. */
 const MAX_RATE_LIMIT_WAIT_MS = 15_000
+/** Auto-reply runs inside webhook `after()` (90s) and can wait out longer TPM windows. */
+export const AUTO_REPLY_RATE_LIMIT_WAIT_MS = 40_000
 
 /** "Please try again in 10.26s" / "in 850ms" → milliseconds, or null. */
 export function rateLimitWaitMs(message: string): number | null {
@@ -37,12 +41,32 @@ export function rateLimitWaitMs(message: string): number | null {
  * drop a customer's reply. Throws `AiError` on any other failure.
  */
 export async function generateReply(args: GenerateArgs): Promise<GenerateResult> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await generateWithRateLimitWait(args)
+    } catch (err) {
+      // Server errors and dropped connections often clear within seconds
+      // (Gemini "overloaded" 503s). Retry a couple of times, then let the
+      // caller decide: the auto-reply answers from the catalogue or hands off.
+      if (!(err instanceof AiError) || !err.retryable) throw err
+      const delay = PROVIDER_RETRY_DELAYS_MS[attempt]
+      if (delay == null) throw err
+      await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+  }
+}
+
+/** Backoff before each retry of a retryable provider error (two retries). */
+export const PROVIDER_RETRY_DELAYS_MS = [1_500, 4_000] as const
+
+async function generateWithRateLimitWait(args: GenerateArgs): Promise<GenerateResult> {
   try {
     return await generateOnce(args)
   } catch (err) {
     if (!(err instanceof AiError) || err.code !== 'rate_limited') throw err
     const wait = rateLimitWaitMs(err.message)
-    if (wait == null || wait > MAX_RATE_LIMIT_WAIT_MS) throw err
+    const cap = args.maxRateLimitWaitMs ?? MAX_RATE_LIMIT_WAIT_MS
+    if (wait == null || wait > cap) throw err
     await new Promise((resolve) => setTimeout(resolve, wait + 250))
     return generateOnce(args)
   }

@@ -31,8 +31,10 @@ services:
       PORT: 3000
       DATABASE_URL: ${DATABASE_URL:-postgres://wacrm:wacrm@db:5432/wacrm}
       MEDIA_ROOT: /data/media
+      VISUAL_MODEL_DIR: /data/models
     volumes:
       - wacrm_media:/data/media
+      - wacrm_models:/data/models
     ports:
       - '${HOST_PORT:-3000}:3000'
     depends_on:
@@ -55,3 +57,4 @@ services:
 volumes:
   wacrm_pgdata:
   wacrm_media:
+  wacrm_models:

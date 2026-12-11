@@ -104,6 +104,49 @@ describe('guardProductReply', () => {
     expect(guardProductReply({ ...args, allowRetry: false })).toMatchObject({ action: 'handoff' })
   })
 
+  it('keeps an honest colour miss and adds the closest product link', () => {
+    const miss: GuardRetrieval = { ...ORANGE, match: 'none' }
+    const out = guardProductReply({
+      text: "We don't have Botanic Bloom in lavender. The closest is Garden Mist.",
+      retrieval: miss,
+      previousAssistant: null,
+      allowRetry: true,
+    })
+    expect(out.action).toBe('send')
+    if (out.action === 'send') {
+      expect(out.text).toMatch(/don't have Botanic Bloom in lavender/i)
+      expect(out.text).toContain(KNOWN)
+    }
+  })
+
+  it('replaces a false we-do-not-have line when the catalogue match is exact', () => {
+    const out = guardProductReply({
+      text: "I'm sorry, but we don't have a King size quilt cover in that maroon pattern.",
+      retrieval: ORANGE,
+      previousAssistant: null,
+      allowRetry: true,
+    })
+    expect(out.action).toBe('send')
+    if (out.action === 'send') {
+      expect(out.text).toContain(KNOWN)
+      expect(out.text).not.toMatch(/don't have/i)
+    }
+  })
+
+  it('drops a false we-do-not-have opening even when the draft already has the link', () => {
+    const out = guardProductReply({
+      text: `I’m sorry, but we don’t have a bedsheet in that exact pattern. 😊 We do have the Leafora Serenity set: ${KNOWN}`,
+      retrieval: ORANGE,
+      previousAssistant: null,
+      allowRetry: true,
+    })
+    expect(out.action).toBe('send')
+    if (out.action === 'send') {
+      expect(out.text).toContain(KNOWN)
+      expect(out.text).not.toMatch(/don[’']t have/i)
+    }
+  })
+
   it('appends real links to a search reply that has none', () => {
     const out = guardProductReply({
       text: 'We have a couple of warm orange queen options.',

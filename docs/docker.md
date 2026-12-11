@@ -7,7 +7,14 @@ runs as a non-root user) and a `docker-compose.yml` with:
 - **`app`** — the Next.js CRM
 
 Media files are stored on a Docker volume (`wacrm_media`) mounted at
-`MEDIA_ROOT` (`/data/media` in the container).
+`MEDIA_ROOT` (`/data/media` in the container). Local image models for
+photo matching are cached on a second volume (`wacrm_models`) mounted at
+`VISUAL_MODEL_DIR` (`/data/models`), so they download once (the default
+`Xenova/siglip-base-patch16-224` model is ~355 MB).
+
+The image is based on `node:22-bookworm-slim` (Debian), not Alpine: the
+local image model runs on `onnxruntime-node`, which has no musl build.
+`fonts-dejavu-core` is installed so contact-sheet numbers render.
 
 ## Quick start
 
@@ -53,5 +60,16 @@ Media files are stored on a Docker volume (`wacrm_media`) mounted at
 - Database migrations under `db/migrations/` are applied with
   `npm run db:migrate` (not by the app container).
 - Received attachments are copied into `chat-media` under `MEDIA_ROOT`.
+- Photo matching: the first product photo after start-up waits for the
+  catalogue image index to build. That downloads every product image once
+  (the store's originals, roughly 2 MB each), so the first run can take
+  several minutes and a large amount of bandwidth. Later runs only embed
+  new or changed images.
 - Automation / flow Wait steps need an external scheduler hitting
   `/api/automations/cron` and `/api/flows/cron` with `x-cron-secret`.
+- Restock waitlist notify: also hit `/api/woocommerce/restock-cron`
+  with the same `x-cron-secret` (every 15–30 minutes).
+- Chat retention: hit `/api/inbox/chats/retention-cron` with the same
+  `x-cron-secret` once a day. It clears chats idle longer than each
+  account's retention days (default 90). Contacts are kept. Add
+  `?dryRun=1` to see the counts without deleting.

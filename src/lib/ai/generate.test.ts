@@ -254,6 +254,96 @@ describe('generateReply — Gemini', () => {
   })
 })
 
+describe('generateReply — retries provider server errors', () => {
+  const okChat = (content: string) =>
+    new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  const serverError = () =>
+    new Response(JSON.stringify({ error: { message: 'The model is overloaded.' } }), {
+      status: 503,
+    })
+  const args = {
+    config: config({ provider: 'openai_compatible', baseUrl: 'https://8.8.8.8/v1' }),
+    systemPrompt: 'sys',
+    messages: [{ role: 'user' as const, content: 'Hi' }],
+  }
+
+  it('retries a 503 and returns the reply once the provider recovers', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(serverError())
+      .mockResolvedValueOnce(okChat('Back again'))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const pending = generateReply(args)
+      await vi.advanceTimersByTimeAsync(1_500)
+      await expect(pending).resolves.toMatchObject({ text: 'Back again' })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives up after two retries with a retryable provider error', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn().mockImplementation(async () => serverError())
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const pending = generateReply(args).catch((err: unknown) => err)
+      await vi.advanceTimersByTimeAsync(10_000)
+      const err = await pending
+      expect(err).toBeInstanceOf(AiError)
+      expect(err).toMatchObject({ code: 'provider_error', retryable: true })
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not retry a 401', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(errResponse(401, { error: { message: 'bad key' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(generateReply(args)).rejects.toMatchObject({
+      code: 'invalid_key',
+      retryable: false,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not retry a timeout, so the webhook budget is kept', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValue(new DOMException('The operation timed out.', 'TimeoutError'))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(generateReply(args)).rejects.toMatchObject({
+      code: 'timeout',
+      retryable: false,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries a dropped connection once it succeeds', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(okChat('Connected'))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const pending = generateReply(args)
+      await vi.advanceTimersByTimeAsync(1_500)
+      await expect(pending).resolves.toMatchObject({ text: 'Connected' })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('generateReply — OpenAI-compatible', () => {
   it('uses the configured endpoint and max_tokens', async () => {
     const fetchMock = vi.fn().mockResolvedValue(

@@ -22,6 +22,7 @@ import { readCappedBody } from '@/lib/whatsapp/webhook-body'
 import { resumeAwaitingReply, runAutomationsForTrigger } from '@/lib/automations/engine'
 import { dispatchInboundToFlows } from '@/lib/flows/engine'
 import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
+import { enrichInboundMediaText } from '@/lib/ai/enrich-inbound-media'
 import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
 import {
   applyBroadcastRecipientStatus,
@@ -32,12 +33,13 @@ import {
   isTemplateWebhookField,
 } from '@/lib/whatsapp/template-webhook'
 import { applyMessageStatus } from '@/lib/whatsapp/message-status-sync'
+import { recoverFailedImageCaption } from '@/lib/whatsapp/media-failure-fallback'
 
 // The `after()` callback in POST runs within this route's max duration.
 // Inbound processing can fan out to per-media Meta verification calls, so
 // give it headroom beyond the platform default (Vercel clamps this to the
 // plan's ceiling). Tune as needed.
-export const maxDuration = 60
+export const maxDuration = 90
 
 interface WhatsAppMessage {
   id: string
@@ -435,6 +437,18 @@ async function handleStatusUpdate(
       })
     : []
 
+  // A product photo Meta could not download (131053): the photo never
+  // reached the customer, so send the caption it carried as text. Only rows
+  // that just moved to `failed` are returned, so a repeat callback is a no-op.
+  if (accountId) {
+    for (const advanced of advancedMessages) {
+      await recoverFailedImageCaption(supabaseAdmin(), accountId, {
+        messageRowId: advanced.id,
+        failureCode: failure?.code ?? null,
+      })
+    }
+  }
+
   // Webhook fan-out for this status change happens at the END of this
   // handler (after the broadcast mirror below), so a slow subscriber
   // endpoint can't delay the broadcast_recipients update.
@@ -631,12 +645,37 @@ async function processMessage(
   }
 
   // Parse message content based on type
-  const { contentText, mediaUrl, mediaType, interactiveReplyId } =
+  let { contentText, mediaUrl, mediaType, interactiveReplyId } =
     await parseMessageContent(
       message,
       accessToken,
       mirrorMedia ? { accountId } : null
     )
+
+  // The messages.content_type CHECK constraint (widened in migration 010
+  // to add 'interactive' for button/list taps) allows:
+  //   text, image, document, audio, video, location, template, interactive
+  // Map incoming WhatsApp types that aren't in that list to the closest
+  // allowed value so the INSERT doesn't fail with a constraint error.
+  const ALLOWED_CONTENT_TYPES = new Set([
+    'text', 'image', 'document', 'audio', 'video',
+    'location', 'template', 'interactive',
+  ])
+  const contentType = ALLOWED_CONTENT_TYPES.has(message.type)
+    ? message.type
+    : message.type === 'sticker'
+      ? 'image'         // stickers are images
+      : message.type === 'button'
+        ? 'interactive' // template quick-reply tap (issue #478)
+        : 'text'        // reaction, unknown → text fallback
+
+  // Resolved after the row exists. Matching runs then, so a slow vision
+  // call cannot drop the photo, and the reply reads the match line.
+  const metaMediaId =
+    message.image?.id ??
+    message.audio?.id ??
+    message.sticker?.id ??
+    null
 
   // Resolve swipe-reply context if present. A missing parent is fine —
   // we just store NULL and the UI renders the message without a quote.
@@ -659,23 +698,6 @@ async function processMessage(
   //   conversation_id, sender_type, content_type, content_text,
   //   media_url, media_type, template_name, message_id, status,
   //   created_at
-
-  // The messages.content_type CHECK constraint (widened in migration 010
-  // to add 'interactive' for button/list taps) allows:
-  //   text, image, document, audio, video, location, template, interactive
-  // Map incoming WhatsApp types that aren't in that list to the closest
-  // allowed value so the INSERT doesn't fail with a constraint error.
-  const ALLOWED_CONTENT_TYPES = new Set([
-    'text', 'image', 'document', 'audio', 'video',
-    'location', 'template', 'interactive',
-  ])
-  const contentType = ALLOWED_CONTENT_TYPES.has(message.type)
-    ? message.type
-    : message.type === 'sticker'
-      ? 'image'         // stickers are images
-      : message.type === 'button'
-        ? 'interactive' // template quick-reply tap (issue #478)
-        : 'text'        // reaction, unknown → text fallback
 
   const receivedAt = new Date(parseInt(message.timestamp) * 1000).toISOString()
 
@@ -719,16 +741,51 @@ async function processMessage(
     return
   }
 
+  // The query builder returns one object when the upsert payload is a
+  // single row, and an array when it is a batch. A conflict returns null
+  // or []. Reading [0] on the object crashes before the match is saved.
+  const inserted = (Array.isArray(insertedRows) ? insertedRows[0] : insertedRows) as
+    | { id?: string }
+    | null
   // Replayed delivery: the message already exists, so acknowledge it as a
   // no-op. Returning here is what keeps a retry from double-bumping unread,
   // re-advancing flows, re-firing automations, re-invoking AI handling, and
   // re-dispatching public webhooks (issue #367).
-  if (!insertedRows || insertedRows.length === 0) {
+  if (!inserted?.id) {
     console.info(
       '[webhook] duplicate inbound message ignored (idempotent replay):',
       message.id
     )
     return
+  }
+
+  // Voice → transcript; image → description plus the visual catalogue match.
+  // Written onto the row before the inbox preview and the auto-reply, so
+  // both see the match line rather than the caption alone.
+  if (
+    (contentType === 'audio' || contentType === 'image') &&
+    metaMediaId
+  ) {
+    const enriched = await enrichInboundMediaText({
+      db: supabaseAdmin(),
+      accountId,
+      contentType,
+      contentText,
+      mediaUrl,
+      mediaType,
+      metaMediaId,
+      accessToken,
+    })
+    if (enriched && enriched !== contentText) {
+      contentText = enriched
+      const { error: enrichError } = await supabaseAdmin()
+        .from('messages')
+        .update({ content_text: contentText })
+        .eq('id', inserted.id)
+      if (enrichError) {
+        console.error('[webhook] media enrichment update failed:', enrichError)
+      }
+    }
   }
 
   const isFirstInboundMessage = await claimFirstInboundMessage(
@@ -886,11 +943,10 @@ async function processMessage(
     }).catch((err) => console.error('[automations] dispatch failed:', err))
   }
 
-  // AI auto-reply. Runs only for plain-text inbound the deterministic
-  // flow runner did NOT consume (flows win over the LLM), and only when
-  // the account has enabled it. Awaited inside `after()` (same reason as
-  // the webhook dispatch below); `dispatchInboundToAiReply` owns its
-  // eligibility gates + try/catch and never throws.
+  // AI auto-reply. Runs for text, transcribed audio, and vision-described
+  // images when the deterministic flow runner did NOT consume the message
+  // (flows win over the LLM). Awaited inside `after()`; `dispatchInboundToAiReply`
+  // owns its eligibility gates + try/catch and never throws.
   if (!contentConsumed && !interactiveReplyId && inboundText.trim()) {
     await dispatchInboundToAiReply({
       accountId,
@@ -983,7 +1039,9 @@ async function parseMessageContent(
         `Failed to verify media ${mediaId} with Meta:`,
         error instanceof Error ? error.message : error
       )
-      return null
+      // Keep the proxy pointer so the inbox can retry Meta later instead of
+      // locking in "Photo unavailable". The proxy re-resolves the media id.
+      return `/api/whatsapp/media/${mediaId}`
     }
   }
 

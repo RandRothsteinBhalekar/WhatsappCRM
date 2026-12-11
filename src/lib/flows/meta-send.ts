@@ -15,6 +15,7 @@ import {
 } from '@/lib/whatsapp/phone-utils'
 import { resolveContactSendTarget } from '@/lib/whatsapp/wa-identity'
 import { assertConversationInAccount } from '@/lib/whatsapp/conversation-scope'
+import { applyPendingMessageStatuses } from '@/lib/whatsapp/message-status-sync'
 import { supabaseAdmin } from './admin-client'
 import { getT } from '@/lib/i18n/translate'
 
@@ -56,6 +57,24 @@ export async function loadAccountMetaCredentials(
   return {
     phoneNumberId: config.phone_number_id,
     accessToken: decrypt(config.access_token),
+  }
+}
+
+/**
+ * Meta can report a status for a wamid before our insert lands (a fast
+ * `failed`, for example). Those are parked in `pending_message_statuses`;
+ * replaying them here applies them to the row we just wrote. The message is
+ * already saved and sent, so a sync failure is logged, never thrown.
+ */
+async function applyParkedStatuses(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  waMessageId: string,
+): Promise<void> {
+  try {
+    await applyPendingMessageStatuses(db, accountId, waMessageId)
+  } catch (err) {
+    console.error('[meta-send] applying parked statuses failed:', err)
   }
 }
 
@@ -167,6 +186,7 @@ export async function engineSendText(
   if (msgErr) {
     throw new Error(t('send.dbInsertFailed', { message: msgErr.message }))
   }
+  await applyParkedStatuses(db, args.accountId, waMessageId)
 
   await db
     .from('conversations')
@@ -192,6 +212,9 @@ interface SendMediaEngineArgs {
   caption?: string
   /** Document-only; ignored by Meta for image/video. */
   filename?: string
+  /** Marks the persisted message row `ai_generated = true` so the inbox
+   *  badges it as an AI reply. Auto-reply product images set this. */
+  aiGenerated?: boolean
 }
 
 /**
@@ -282,12 +305,15 @@ export async function engineSendMedia(
     sender_type: 'bot',
     content_type: args.kind,
     content_text: args.caption ?? null,
+    media_url: args.link,
     message_id: waMessageId,
     status: 'sent',
+    ai_generated: args.aiGenerated ?? false,
   })
   if (msgErr) {
     throw new Error(t('send.dbInsertFailed', { message: msgErr.message }))
   }
+  await applyParkedStatuses(db, args.accountId, waMessageId)
 
   await db
     .from('conversations')

@@ -37,6 +37,11 @@ interface PendingStatusRow {
 
 export const PENDING_STATUS_TTL_MS = 24 * 60 * 60 * 1000
 
+/**
+ * Find this account's message rows for a wamid. Two plain queries: the
+ * tenant check lives on `conversations`, so an embedded join is not needed
+ * (and the local query builder does not support one).
+ */
 async function findAccountMessages(
   db: SupabaseClient,
   accountId: string,
@@ -44,15 +49,29 @@ async function findAccountMessages(
 ): Promise<AccountMessage[] | null> {
   const { data, error } = await db
     .from('messages')
-    .select('id, conversation_id, status, conversations!inner(account_id)')
+    .select('id, conversation_id, status')
     .eq('message_id', wamid)
-    .eq('conversations.account_id', accountId)
 
   if (error) {
     console.error('[message-status] message lookup failed:', error.message)
     return null
   }
-  return (data ?? []) as AccountMessage[]
+  const rows = (data ?? []) as AccountMessage[]
+  if (rows.length === 0) return []
+
+  const conversationIds = [...new Set(rows.map((row) => row.conversation_id))]
+  const { data: owned, error: ownedError } = await db
+    .from('conversations')
+    .select('id')
+    .in('id', conversationIds)
+    .eq('account_id', accountId)
+
+  if (ownedError) {
+    console.error('[message-status] conversation lookup failed:', ownedError.message)
+    return null
+  }
+  const ownedIds = new Set(((owned ?? []) as { id: string }[]).map((c) => c.id))
+  return rows.filter((row) => ownedIds.has(row.conversation_id))
 }
 
 async function advanceMessages(

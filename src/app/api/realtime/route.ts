@@ -69,7 +69,7 @@ export async function GET() {
           connect_timeout: 10,
           onnotice: () => {},
         });
-        unlist = await listenSql.listen("wacrm_realtime", (payload) => {
+        const listening = await listenSql.listen("wacrm_realtime", (payload) => {
           try {
             const msg = JSON.parse(payload) as {
               account_id?: string | null;
@@ -84,6 +84,9 @@ export async function GET() {
             /* ignore malformed */
           }
         });
+        unlist = () => {
+          void listening.unlisten();
+        };
       } catch (err) {
         console.error("[realtime] listen failed:", err);
         // Keep the SSE open so clients can rely on heartbeats / polling.

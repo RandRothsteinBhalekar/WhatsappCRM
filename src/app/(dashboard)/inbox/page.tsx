@@ -501,6 +501,18 @@ function InboxPageInner() {
   }, [router]);
 
 
+  // A chat was cleared (history deleted, contact kept). Drop it from the
+  // list, and close the thread if it is the one on screen.
+  const handleConversationCleared = useCallback(
+    (conversationId: string) => {
+      setConversations((prev) => prev.filter((c) => c.id !== conversationId));
+      if (activeConversation?.id === conversationId) {
+        handleCloseConversation();
+      }
+    },
+    [activeConversation?.id, handleCloseConversation],
+  );
+
   const handleMessagesLoaded = useCallback(
     (loaded: Message[], conversationId: string) => {
       setMessages((prev) => mergeFetchedPage(prev, loaded, conversationId));
@@ -629,6 +641,7 @@ function InboxPageInner() {
             onRefresh={handleManualRefresh}
             contactPanelOpen={contactPanelOpen}
             onToggleContactPanel={handleToggleContactPanel}
+            onConversationCleared={handleConversationCleared}
           />
         </div>
 

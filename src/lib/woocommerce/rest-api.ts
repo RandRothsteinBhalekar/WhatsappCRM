@@ -1,8 +1,9 @@
+import { catalogueBlurb, includedItemsFrom, inferSize } from './infer-size'
 import { assertStoreUrlDeliverable, normalizeStoreUrl } from './store-url'
-import type { WooProduct } from './store-api'
+import { galleryUrlsFrom, type WooProduct } from './store-api'
 
 const DEFAULT_TIMEOUT_MS = 8_000
-const BLURB_MAX = 240
+const BLURB_MAX = 1500
 
 interface RestAttribute {
   name?: string
@@ -12,6 +13,11 @@ interface RestAttribute {
 
 interface RestCategory {
   name?: string
+  slug?: string
+}
+
+interface RestImage {
+  src?: string
 }
 
 export interface RestProductRaw {
@@ -23,8 +29,11 @@ export interface RestProductRaw {
   sale_price?: string
   stock_status?: string
   short_description?: string
+  description?: string
   attributes?: RestAttribute[]
   categories?: RestCategory[]
+  images?: RestImage[]
+  sku?: string
 }
 
 /** Basic auth header. The secret is never placed on the URL. */
@@ -81,16 +90,26 @@ function restPriceAmount(raw: RestProductRaw): number | null {
 
 export function mapRestProduct(raw: RestProductRaw): WooProduct | null {
   if (typeof raw.id !== 'number' || !raw.name || !raw.permalink) return null
-  const size = attrValues(raw.attributes, ['size'])[0] ?? null
+  let size = attrValues(raw.attributes, ['size'])[0] ?? null
+  let sizeSlug = size ? size.toLowerCase().replace(/\s+/g, '-') : null
   const colors = attrValues(raw.attributes, ['color', 'colour'])
   const thread = attrValues(raw.attributes, ['thread count', 'thread-count'])[0] ?? null
   const categories = (raw.categories ?? [])
     .map((c) => c.name?.trim())
     .filter((n): n is string => !!n)
   const amount = restPriceAmount(raw)
-  const blurb = raw.short_description
-    ? stripHtml(raw.short_description).slice(0, BLURB_MAX)
-    : null
+  const blurb = catalogueBlurb(raw.short_description, raw.description, BLURB_MAX)
+  if (!sizeSlug) {
+    const inferred = inferSize({
+      sku: raw.sku,
+      categories: raw.categories,
+      text: stripHtml(`${raw.short_description ?? ''} ${raw.description ?? ''}`),
+    })
+    if (inferred) {
+      size = inferred.size
+      sizeSlug = inferred.sizeSlug
+    }
+  }
   const attributeBits = [
     colors.length > 0 ? `Color: ${colors.join(', ')}` : null,
     categories.length > 0 ? `Categories: ${categories.slice(0, 2).join(', ')}` : null,
@@ -102,13 +121,47 @@ export function mapRestProduct(raw: RestProductRaw): WooProduct | null {
     priceLabel: amount == null ? 'Price unavailable' : `$${amount.toFixed(2)}`,
     priceAmount: amount,
     size,
-    sizeSlug: size ? size.toLowerCase().replace(/\s+/g, '-') : null,
+    sizeSlug,
     threadCount: thread,
     inStock: raw.stock_status !== 'outofstock',
     color: colors[0]?.toLowerCase() ?? null,
     attributesLine: attributeBits.length > 0 ? attributeBits.join(' | ') : null,
     blurb: blurb || null,
+    included: includedItemsFrom(raw.short_description, raw.description),
+    imageUrl: galleryUrlsFrom(raw.images)[0] ?? null,
+    imageUrls: galleryUrlsFrom(raw.images),
+    sku: raw.sku?.trim() || null,
   }
+}
+
+/** Fetch one product by id (REST v3). */
+export async function fetchRestProductById(args: {
+  storeUrl: string
+  consumerKey: string
+  consumerSecret: string
+  productId: number
+  timeoutMs?: number
+}): Promise<WooProduct | null> {
+  const storeUrl = normalizeStoreUrl(args.storeUrl)
+  if (!storeUrl.startsWith('https://')) {
+    throw new Error('WooCommerce REST API requires https')
+  }
+  await assertStoreUrlDeliverable(storeUrl)
+  const url = `${storeUrl}/wp-json/wc/v3/products/${args.productId}`
+  const timeoutMs = args.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: restAuthorizationHeader(args.consumerKey, args.consumerSecret),
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+    redirect: 'manual',
+  })
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(`WooCommerce REST API returned ${res.status}`)
+  const json = (await res.json().catch(() => null)) as RestProductRaw | null
+  return json ? mapRestProduct(json) : null
 }
 
 export interface SearchRestProductsArgs {

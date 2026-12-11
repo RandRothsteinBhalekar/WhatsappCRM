@@ -39,7 +39,9 @@ export async function GET() {
 
     const { data, error } = await supabase
       .from('woocommerce_configs')
-      .select('store_url, is_active, consumer_key, consumer_secret')
+      .select(
+        'store_url, is_active, consumer_key, consumer_secret, restock_template_name, restock_template_language',
+      )
       .eq('account_id', accountId)
       .maybeSingle()
 
@@ -58,6 +60,8 @@ export async function GET() {
       is_active: data.is_active,
       has_consumer_key: !!data.consumer_key,
       has_consumer_secret: !!data.consumer_secret,
+      restock_template_name: data.restock_template_name ?? null,
+      restock_template_language: data.restock_template_language ?? 'en_US',
     })
   } catch (err) {
     return toErrorResponse(err)
@@ -147,15 +151,34 @@ export async function POST(request: Request) {
       )
     }
 
+    const restockTemplateName =
+      typeof body.restock_template_name === 'string'
+        ? body.restock_template_name.trim() || null
+        : body.restock_template_name === null
+          ? null
+          : undefined
+    const restockTemplateLanguage =
+      typeof body.restock_template_language === 'string'
+        ? body.restock_template_language.trim() || 'en_US'
+        : undefined
+
+    const upsertRow: Record<string, unknown> = {
+      account_id: accountId,
+      created_by: userId,
+      store_url: storeUrl,
+      is_active: isActive,
+      consumer_key: keyCipher,
+      consumer_secret: secretCipher,
+    }
+    if (restockTemplateName !== undefined) {
+      upsertRow.restock_template_name = restockTemplateName
+    }
+    if (restockTemplateLanguage !== undefined) {
+      upsertRow.restock_template_language = restockTemplateLanguage
+    }
+
     const { error } = await supabase.from('woocommerce_configs').upsert(
-      {
-        account_id: accountId,
-        created_by: userId,
-        store_url: storeUrl,
-        is_active: isActive,
-        consumer_key: keyCipher,
-        consumer_secret: secretCipher,
-      },
+      upsertRow,
       { onConflict: 'account_id' },
     )
 
@@ -173,6 +196,11 @@ export async function POST(request: Request) {
       is_active: isActive,
       has_consumer_key: !!keyCipher,
       has_consumer_secret: !!secretCipher,
+      restock_template_name:
+        restockTemplateName !== undefined
+          ? restockTemplateName
+          : undefined,
+      restock_template_language: restockTemplateLanguage,
     })
   } catch (err) {
     return toErrorResponse(err)

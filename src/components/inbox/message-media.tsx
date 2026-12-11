@@ -232,10 +232,24 @@ export function MediaAudioBubble({
   t: Translator;
 }) {
   const { downloading, download } = useMediaDownload(message, t);
+  // Voice notes are small Opus/Ogg files. Loading through a blob URL
+  // avoids Chromium's "0:00" duration when the media route used to omit
+  // Content-Length / Range (and still helps if a proxy strips them).
+  const { src, status } = useMediaBlobUrl(message.media_url, {
+    forceBlob: true,
+  });
 
   return (
     <div className="flex items-center gap-2">
-      <audio src={message.media_url} controls className="max-w-60" />
+      {status === "error" ? (
+        <MediaUnavailable label={t("audio")} t={t} />
+      ) : status !== "ready" || !src ? (
+        <div className="flex h-10 w-60 items-center justify-center rounded-lg bg-muted/40">
+          <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+        </div>
+      ) : (
+        <audio src={src} controls preload="metadata" className="max-w-60" />
+      )}
       <MediaActionButton
         icon={Download}
         label={t("download")}

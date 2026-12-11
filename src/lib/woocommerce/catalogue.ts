@@ -7,6 +7,8 @@
  * in memory; size, type, colour and price are then filtered locally.
  */
 import { colorFamiliesOf } from './colors'
+import { includesQuiltCoverFrom } from './infer-size'
+import { patternFamiliesOf } from './patterns'
 import { fetchRestProductPage } from './rest-api'
 import { fetchStoreProductPage, type WooProduct } from './store-api'
 import { normalizeStoreUrl } from './store-url'
@@ -21,6 +23,8 @@ export interface CatalogueItem {
   /** Name suffix after the last dash ("Marigold Ember"), or null. */
   colorName: string | null
   colorFamilies: string[]
+  /** Pattern families (ornamental, floral, botanical, geometric, abstract, plain). */
+  patterns?: string[]
   type: ProductType
   pieces: number | null
   size: string | null
@@ -30,6 +34,16 @@ export interface CatalogueItem {
   priceLabel: string
   inStock: boolean
   permalink: string
+  imageUrl?: string | null
+  /** Gallery image URLs (cover first), for visual photo matching. */
+  imageUrls?: string[]
+  sku?: string | null
+  /** Plain-text short description, for photo-to-product ranking. */
+  blurb?: string | null
+  /** Store's "Included" / "What's Inside" list, when present. */
+  included?: string | null
+  /** True for quilt covers and multi-piece sets (e.g. 5- and 7-piece) that include a quilt cover. */
+  includesQuiltCover?: boolean
 }
 
 export interface CatalogueSnapshot {
@@ -121,6 +135,7 @@ export function toCatalogueItem(product: WooProduct): CatalogueItem {
     design: parsed.design,
     colorName: parsed.colorName,
     colorFamilies: colorFamiliesOf(parsed.colorName),
+    patterns: patternFamiliesOf([name, parsed.design, product.blurb].filter(Boolean).join(' ')),
     type: parsed.type,
     pieces: parsed.pieces,
     size: product.size,
@@ -130,6 +145,12 @@ export function toCatalogueItem(product: WooProduct): CatalogueItem {
     priceLabel: product.priceLabel,
     inStock: product.inStock,
     permalink: product.permalink,
+    imageUrl: product.imageUrl ?? null,
+    imageUrls: product.imageUrls ?? (product.imageUrl ? [product.imageUrl] : []),
+    sku: product.sku ?? null,
+    blurb: product.blurb ?? null,
+    included: product.included ?? null,
+    includesQuiltCover: includesQuiltCoverFrom(product.included, parsed.type, parsed.pieces),
   }
 }
 

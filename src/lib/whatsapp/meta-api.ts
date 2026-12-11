@@ -448,11 +448,26 @@ export interface SendMediaMessageArgs {
  * OGG/Opus file as a playable voice note (waveform) rather than a file
  * attachment.
  */
+/**
+ * Meta fetches media from the link itself and fails with 131053 when the
+ * URL is not a clean ASCII URL (WordPress uploads with a raw en dash or a
+ * space in the filename). Percent-encode the path the same way a browser
+ * would; URLs that are already encoded come back unchanged.
+ */
+export function encodeMediaLink(link: string): string {
+  try {
+    return new URL(link).href
+  } catch {
+    return link
+  }
+}
+
 export async function sendMediaMessage(
   args: SendMediaMessageArgs,
 ): Promise<MetaSendResult> {
-  const { phoneNumberId, accessToken, to, kind, link, caption, filename, contextMessageId } = args
-  if (!link) throw new Error('sendMediaMessage requires a link.')
+  const { phoneNumberId, accessToken, to, kind, link: rawLink, caption, filename, contextMessageId } = args
+  if (!rawLink) throw new Error('sendMediaMessage requires a link.')
+  const link = encodeMediaLink(rawLink)
   const url = `${META_API_BASE}/${phoneNumberId}/messages`
 
   // Audio accepts neither caption nor filename per Meta's spec — adding
@@ -1199,9 +1214,13 @@ function validateInteractiveHeaderFooter(
 // Media
 // ============================================================
 
+/** Meta media lookup / CDN download. Keep short so webhook `after()` still has time for AI. */
+export const META_MEDIA_TIMEOUT_MS = 10_000
+
 export interface GetMediaUrlArgs {
   mediaId: string
   accessToken: string
+  timeoutMs?: number
 }
 
 /**
@@ -1218,8 +1237,10 @@ export async function getMediaUrl(
   args: GetMediaUrlArgs
 ): Promise<{ url: string; mimeType: string; fileSize: number | null }> {
   const { mediaId, accessToken } = args
+  const timeoutMs = args.timeoutMs ?? META_MEDIA_TIMEOUT_MS
   const response = await fetch(`${META_API_BASE}/${mediaId}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(timeoutMs),
   })
   if (!response.ok) {
     await throwMetaError(response, `Media fetch failed: ${response.status}`)
@@ -1239,6 +1260,7 @@ export async function getMediaUrl(
 export interface DownloadMediaArgs {
   downloadUrl: string
   accessToken: string
+  timeoutMs?: number
 }
 
 /**
@@ -1249,8 +1271,10 @@ export async function downloadMedia(
   args: DownloadMediaArgs
 ): Promise<{ buffer: Buffer; contentType: string }> {
   const { downloadUrl, accessToken } = args
+  const timeoutMs = args.timeoutMs ?? META_MEDIA_TIMEOUT_MS
   const response = await fetch(downloadUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(timeoutMs),
   })
   if (!response.ok) {
     throw new Error(`Media download failed: ${response.status}`)

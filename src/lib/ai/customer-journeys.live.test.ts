@@ -9,6 +9,7 @@ import {
   type CatalogueSnapshot,
   type ProductType,
 } from '@/lib/woocommerce/catalogue'
+import { formatQuoteLine } from '@/lib/woocommerce/photo-match-line'
 import { isInventoryRefusal, looksCutOff, productUrls } from '@/lib/woocommerce/reply-guard'
 import { composeGroundedReply } from './compose-reply'
 import { loadAiConfig } from './config'
@@ -45,11 +46,31 @@ interface Expectation {
   mentionsAny?: RegExp[]
   /** If it does not hand off, the reply must say the item is unavailable. */
   saysUnavailable?: boolean
+  /** Reply must emit [[IMAGE:id]] for catalogue products that have images. */
+  imageMarkers?: boolean
+  /** Relation checks, against the anchor (the product the customer quoted, or the one carried from it). */
+  /** Linked products are the anchor's pattern. */
+  anchorDesign?: boolean
+  /** Linked products are not the anchor's pattern. */
+  notAnchorDesign?: boolean
+  /** Linked products are not the anchor's colourway. */
+  notAnchorColor?: boolean
+  /** Linked products share the anchor's colour family. */
+  sameColorFamilyAsAnchor?: boolean
+  /** Linked products have the anchor's type and size. */
+  sameTypeAndSizeAsAnchor?: boolean
+  /** Linked products cost less than the anchor. */
+  cheaperThanAnchor?: boolean
 }
 
 interface Turn {
   say: string
   expect: Expectation
+  /**
+   * Swipe-reply to the first product the previous bot reply linked, like a
+   * customer tapping that product's photo. The quote becomes the anchor.
+   */
+  quotePrevious?: boolean
 }
 
 interface Journey {
@@ -152,6 +173,105 @@ const JOURNEYS: Journey[] = [
       },
     ],
   },
+  {
+    name: 'Asks for product pictures',
+    turns: [
+      {
+        say: 'can you share some pictures of GeoFrame Luxe please',
+        expect: {
+          links: 'some',
+          imageMarkers: true,
+          mentionsAny: [/geoframe/i],
+        },
+      },
+    ],
+  },
+  {
+    name: 'Light pink, swipe "same colour different pattern", then "same pattern different colour"',
+    turns: [
+      {
+        say: 'Show me light pink quilt covers',
+        expect: { links: 'some', types: ['quilt_cover'], colors: ['pink'] },
+      },
+      {
+        say: 'I want same color but different pattern',
+        quotePrevious: true,
+        expect: {
+          links: 'some',
+          types: ['quilt_cover'],
+          sameColorFamilyAsAnchor: true,
+          notAnchorDesign: true,
+          sameTypeAndSizeAsAnchor: true,
+        },
+      },
+      {
+        say: 'Sorry I want the same pattern but different color',
+        expect: {
+          links: 'some',
+          anchorDesign: true,
+          notAnchorColor: true,
+          sameTypeAndSizeAsAnchor: true,
+        },
+      },
+    ],
+  },
+  {
+    name: 'Pink double, swipe "do you have this in queen?"',
+    turns: [
+      {
+        say: 'Show me pink quilt covers in double',
+        expect: { links: 'some', size: 'double', colors: ['pink'] },
+      },
+      {
+        say: 'Do you have this in queen?',
+        quotePrevious: true,
+        expect: {
+          links: 'some',
+          size: 'queen',
+          anchorDesign: true,
+          sameColorFamilyAsAnchor: true,
+        },
+      },
+    ],
+  },
+  {
+    // Honest miss: the design is not stocked in that size, so the bot says so
+    // and shows only the same design in the sizes it does have.
+    name: 'Pink double, swipe "do you have this in king?" (not stocked)',
+    turns: [
+      {
+        say: 'Show me pink quilt covers in double',
+        expect: { links: 'some', size: 'double', colors: ['pink'] },
+      },
+      {
+        say: 'Do you have this in king?',
+        quotePrevious: true,
+        expect: {
+          handoff: 'allowed',
+          saysUnavailable: true,
+          anchorDesign: true,
+        },
+      },
+    ],
+  },
+  {
+    name: 'Quilt covers in queen, swipe "anything cheaper?"',
+    turns: [
+      {
+        say: 'Show me quilt covers in queen',
+        expect: { links: 'some', size: 'queen', types: ['quilt_cover'] },
+      },
+      {
+        say: 'anything cheaper?',
+        quotePrevious: true,
+        expect: {
+          links: 'some',
+          sameTypeAndSizeAsAnchor: true,
+          cheaperThanAnchor: true,
+        },
+      },
+    ],
+  },
 ]
 
 interface TurnRecord {
@@ -188,6 +308,7 @@ function checkTurn(
   exp: Expectation,
   reply: { text: string; handoff: boolean },
   previous: string | null,
+  anchor: CatalogueItem | null = null,
 ): string[] {
   const problems: string[] = []
   const handoff = exp.handoff ?? 'forbidden'
@@ -232,6 +353,29 @@ function checkTurn(
     if (exp.design && item.design !== exp.design) {
       problems.push(`linked ${item.name} is not ${exp.design}`)
     }
+    if (anchor) {
+      if (exp.anchorDesign && item.design !== anchor.design) {
+        problems.push(`linked ${item.name} is not the anchor pattern ${anchor.design}`)
+      }
+      if (exp.notAnchorDesign && item.design === anchor.design) {
+        problems.push(`linked ${item.name} is the anchor pattern ${anchor.design}`)
+      }
+      if (exp.notAnchorColor && item.colorName === anchor.colorName) {
+        problems.push(`linked ${item.name} is the anchor colourway ${anchor.colorName}`)
+      }
+      if (exp.sameColorFamilyAsAnchor && !item.colorFamilies.some((f) => anchor.colorFamilies.includes(f))) {
+        problems.push(`linked ${item.name} is not in the anchor colour family`)
+      }
+      if (exp.sameTypeAndSizeAsAnchor && (item.type !== anchor.type || item.sizeSlug !== anchor.sizeSlug)) {
+        problems.push(`linked ${item.name} is not the anchor's type and size`)
+      }
+      if (
+        exp.cheaperThanAnchor &&
+        !(item.priceAmount != null && anchor.priceAmount != null && item.priceAmount < anchor.priceAmount)
+      ) {
+        problems.push(`linked ${item.name} is not cheaper than ${anchor.name}`)
+      }
+    }
   }
 
   if (exp.colorNames) {
@@ -257,6 +401,21 @@ function checkTurn(
   if (exp.saysUnavailable && !UNAVAILABLE_RE.test(text)) {
     problems.push('does not say the item is unavailable')
   }
+  if (exp.imageMarkers) {
+    if (/\b(?:can'?t|cannot|unable to)\s+(?:send|share|attach)\s+(?:images?|pictures?|photos?)\b/i.test(text)) {
+      problems.push('refused to send images')
+    }
+    const ids = [...text.matchAll(/\[\[IMAGE:(\d+)\]\]/gi)].map((m) => Number(m[1]))
+    if (ids.length === 0) {
+      problems.push('expected [[IMAGE:id]] markers')
+    } else {
+      const byId = new Map(snap.items.map((i) => [i.id, i]))
+      const withImage = ids.filter((id) => byId.get(id)?.imageUrl)
+      if (withImage.length === 0) {
+        problems.push('IMAGE markers did not match catalogue rows with images')
+      }
+    }
+  }
   return problems
 }
 
@@ -280,17 +439,40 @@ async function composeWithPatience(messages: ChatMessage[]) {
   }
 }
 
+/** The first catalogue product the bot linked in `text`, or null. */
+function firstLinkedItem(text: string): CatalogueItem | null {
+  const byLink = new Map(snap.items.map((i) => [normalizePermalink(i.permalink), i]))
+  for (const url of productUrls(text)) {
+    const item = byLink.get(normalizePermalink(url))
+    if (item) return item
+  }
+  return null
+}
+
 async function runJourney(journey: Journey, run: number): Promise<RunRecord> {
   const record: RunRecord = { journey: journey.name, run, turns: [] }
   const messages: ChatMessage[] = []
   let previous: string | null = null
+  // The product the customer quoted; later relation turns are checked against it.
+  let anchor: CatalogueItem | null = null
   for (const turn of journey.turns) {
-    messages.push({ role: 'user', content: turn.say })
+    let say = turn.say
+    const quoteProblems: string[] = []
+    if (turn.quotePrevious) {
+      const quoted = previous ? firstLinkedItem(previous) : null
+      if (quoted) {
+        say = `${formatQuoteLine(quoted.name)}\n${turn.say}`
+        anchor = quoted
+      } else {
+        quoteProblems.push('no product linked in the previous reply to quote')
+      }
+    }
+    messages.push({ role: 'user', content: say })
     const started = Date.now()
     const composed = await composeWithPatience([...messages])
-    const problems = checkTurn(turn.expect, composed, previous)
+    const problems = [...quoteProblems, ...checkTurn(turn.expect, composed, previous, anchor)]
     record.turns.push({
-      say: turn.say,
+      say,
       reply: composed.text,
       handoff: composed.handoff,
       outcome: composed.outcome,

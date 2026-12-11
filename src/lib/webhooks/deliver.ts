@@ -55,7 +55,9 @@ export async function dispatchWebhookEvent(
       .select('id, url, secret')
       .eq('account_id', accountId)
       .eq('is_active', true)
-      .contains('events', [event]);
+      // `events` is a text[]: `overlaps` (&&) matches "the endpoint lists this
+      // event". `contains` casts the value to jsonb, which Postgres rejects.
+      .overlaps('events', [event]);
 
     if (error || !rows || rows.length === 0) return;
 

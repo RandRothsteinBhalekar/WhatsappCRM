@@ -2,14 +2,23 @@ import { supabaseAdmin } from './admin-client'
 import { loadAiConfig } from './config'
 import { buildConversationContext } from './context'
 import { composeGroundedReply } from './compose-reply'
+import { parseImageProductIds, parseWaitlistProductIds } from './defaults'
 import { buildHandoffSummary } from './handoff'
+import {
+  PHOTO_INTRO_FALLBACK,
+  productImageCaption,
+  stripImagedProducts,
+} from './product-images'
 import { logAiUsage } from './usage'
 import {
+  engineSendMedia,
   engineSendText,
   loadAccountMetaCredentials,
 } from '@/lib/flows/meta-send'
 import { sendTypingIndicator } from '@/lib/whatsapp/meta-api'
 import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
+import { enrollStockWaitlist } from '@/lib/woocommerce/waitlist'
+import type { CatalogueItem } from '@/lib/woocommerce/catalogue'
 
 interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -59,7 +68,10 @@ export async function dispatchInboundToAiReply(
     const db = supabaseAdmin()
 
     const config = await loadAiConfig(db, accountId)
-    if (!config || !config.autoReplyEnabled) return
+    if (!config || !config.autoReplyEnabled) {
+      console.info(`[ai auto-reply] skip conv=${conversationId}: ai or auto-reply disabled`)
+      return
+    }
 
     // Deterministic, user-configured responders win over the LLM — the
     // caller already excludes messages a Flow consumed. Message-level
@@ -76,22 +88,42 @@ export async function dispatchInboundToAiReply(
       .eq('is_active', true)
       .in('trigger_type', ['new_message_received', 'keyword_match'])
       .limit(1)
-    if (autoResponders && autoResponders.length > 0) return
+    if (autoResponders && autoResponders.length > 0) {
+      console.info(`[ai auto-reply] skip conv=${conversationId}: active message automation`)
+      return
+    }
 
     const { data: conv, error: convErr } = await db
       .from('conversations')
       .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
       .eq('id', conversationId)
       .maybeSingle()
-    if (convErr || !conv) return
-    if (conv.assigned_agent_id) return // a human owns this thread
-    if (conv.ai_autoreply_disabled) return // handed off / turned off here
+    if (convErr || !conv) {
+      console.info(`[ai auto-reply] skip conv=${conversationId}: conversation not found`)
+      return
+    }
+    if (conv.assigned_agent_id) {
+      console.info(`[ai auto-reply] skip conv=${conversationId}: assigned to agent`)
+      return
+    }
+    if (conv.ai_autoreply_disabled) {
+      console.info(`[ai auto-reply] skip conv=${conversationId}: auto-reply disabled on thread`)
+      return
+    }
     // Cheap early-out; the authoritative cap check is the atomic claim
     // below (this read can race a concurrent inbound).
-    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
+    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) {
+      console.info(
+        `[ai auto-reply] skip conv=${conversationId}: cap reached (${conv.ai_reply_count}/${config.autoReplyMaxPerConversation})`,
+      )
+      return
+    }
 
     const messages = await buildConversationContext(db, conversationId)
-    if (messages.length === 0) return
+    if (messages.length === 0) {
+      console.info(`[ai auto-reply] skip conv=${conversationId}: empty context`)
+      return
+    }
 
     // Account-wide throttle on the shared BYO key. The per-conversation
     // cap bounds one thread; this bounds a burst across many threads (a
@@ -145,7 +177,46 @@ export async function dispatchInboundToAiReply(
       })
     }
 
-    const text = composed.text
+    const parsedWaitlist = parseWaitlistProductIds(composed.text)
+    for (const productId of parsedWaitlist.productIds) {
+      const item = composed.retrieval.items.find((i) => i.id === productId)
+      try {
+        await enrollStockWaitlist({
+          db,
+          accountId,
+          contactId,
+          conversationId,
+          productId,
+          items: composed.retrieval.items,
+          productName: item?.name,
+          permalink: item?.permalink,
+        })
+      } catch (err) {
+        // Never block the customer-facing reply on a waitlist write failure.
+        console.error('[ai auto-reply] waitlist enroll failed:', err)
+      }
+    }
+    const parsedImages = parseImageProductIds(parsedWaitlist.text)
+    // Products sent as photos: each photo carries its own caption and link.
+    const imaged: { item: CatalogueItem; imageUrl: string }[] = []
+    for (const productId of parsedImages.productIds) {
+      const item = composed.retrieval.items.find((i) => i.id === productId)
+      if (item?.imageUrl) imaged.push({ item, imageUrl: item.imageUrl })
+    }
+    let text = parsedImages.text
+    if (!text && parsedWaitlist.productIds.length > 0) {
+      text =
+        "Thanks! We'll notify you when that item is back in stock. 😊"
+    }
+    if (!text && parsedImages.productIds.length > 0) {
+      text = PHOTO_INTRO_FALLBACK
+    }
+    // The photos carry their own caption and link, so the text above keeps
+    // only the intro.
+    text = stripImagedProducts(
+      text,
+      imaged.map((entry) => entry.item),
+    )
     if (composed.handoff || !text) {
       // The model can't (or shouldn't) answer — stop auto-replying on
       // this thread and hand it to a human. We (a) pause the bot here
@@ -168,6 +239,12 @@ export async function dispatchInboundToAiReply(
         update.assigned_agent_id = config.handoffAgentId
       }
       await db.from('conversations').update(update).eq('id', conversationId)
+      // Log the reason too: the bot is paused until a human clicks Resume AI,
+      // so the pause must be diagnosable from the server log alone.
+      const reason = composed.handoffReason ?? (composed.handoff ? 'unknown' : 'no_text')
+      console.info(
+        `[ai auto-reply] handoff conv=${conversationId}: paused auto-reply reason=${reason} outcome=${composed.outcome}`,
+      )
       return
     }
 
@@ -175,6 +252,7 @@ export async function dispatchInboundToAiReply(
       inboundMessageId &&
       (await hasNewerInbound(db, conversationId, inboundMessageId))
     ) {
+      console.info(`[ai auto-reply] skip conv=${conversationId}: newer inbound arrived`)
       return
     }
 
@@ -198,7 +276,10 @@ export async function dispatchInboundToAiReply(
       console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
       return
     }
-    if (claimed !== true) return
+    if (claimed !== true) {
+      console.info(`[ai auto-reply] skip conv=${conversationId}: reply slot cap claimed`)
+      return
+    }
 
     try {
       await engineSendText({
@@ -209,6 +290,38 @@ export async function dispatchInboundToAiReply(
         text,
         aiGenerated: true,
       })
+      for (const { item, imageUrl } of imaged) {
+        const caption = productImageCaption(item)
+        try {
+          await engineSendMedia({
+            accountId,
+            userId: configOwnerUserId,
+            conversationId,
+            contactId,
+            kind: 'image',
+            link: imageUrl,
+            caption,
+            aiGenerated: true,
+          })
+        } catch (mediaErr) {
+          // The photo did not go out. Send its caption as text so the link
+          // still reaches the customer, and keep going so one bad image does
+          // not block the rest.
+          console.error('[ai auto-reply] product image send failed; sending caption as text:', mediaErr)
+          try {
+            await engineSendText({
+              accountId,
+              userId: configOwnerUserId,
+              conversationId,
+              contactId,
+              text: caption,
+              aiGenerated: true,
+            })
+          } catch (captionErr) {
+            console.error('[ai auto-reply] caption text fallback failed:', captionErr)
+          }
+        }
+      }
     } catch (sendErr) {
       // The slot was claimed before the send. A Meta auth failure used to
       // leave the count incremented with no bubble, and after the cap the

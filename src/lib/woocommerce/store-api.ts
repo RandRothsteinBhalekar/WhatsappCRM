@@ -1,4 +1,7 @@
+import { catalogueBlurb, includedItemsFrom, inferSize, plainText } from './infer-size'
 import { assertStoreUrlDeliverable, normalizeStoreUrl } from './store-url'
+
+const BLURB_MAX = 1500
 
 const DEFAULT_TIMEOUT_MS = 8_000
 
@@ -19,6 +22,28 @@ export interface WooProduct {
   attributesLine?: string | null
   /** Plain-text short description, HTML already stripped. */
   blurb?: string | null
+  /** Store's "Included" / "What's Inside" list, when present. */
+  included?: string | null
+  /** First product image URL when the API provides one. */
+  imageUrl?: string | null
+  /** Up to MAX_GALLERY_IMAGES gallery image URLs, cover first. */
+  imageUrls?: string[]
+  /** SKU when the API provides one (REST v3). */
+  sku?: string | null
+}
+
+/** Gallery images kept per product for visual matching. */
+export const MAX_GALLERY_IMAGES = 6
+
+/** Gallery URLs in order, de-duplicated, capped at MAX_GALLERY_IMAGES. */
+export function galleryUrlsFrom(images: { src?: string; thumbnail?: string }[] | undefined): string[] {
+  const out: string[] = []
+  for (const image of images ?? []) {
+    const url = image.src?.trim() || image.thumbnail?.trim() || ''
+    if (url && !out.includes(url)) out.push(url)
+    if (out.length >= MAX_GALLERY_IMAGES) break
+  }
+  return out
 }
 
 interface StorePrices {
@@ -45,6 +70,16 @@ interface StoreAttribute {
   terms?: StoreAttributeTerm[]
 }
 
+interface StoreImage {
+  src?: string
+  thumbnail?: string
+}
+
+interface StoreCategory {
+  name?: string
+  slug?: string
+}
+
 interface StoreProductRaw {
   id?: number
   name?: string
@@ -52,6 +87,11 @@ interface StoreProductRaw {
   prices?: StorePrices
   is_in_stock?: boolean
   attributes?: StoreAttribute[]
+  images?: StoreImage[]
+  sku?: string
+  short_description?: string
+  description?: string
+  categories?: StoreCategory[]
 }
 
 function attrTerm(
@@ -95,22 +135,45 @@ export function mapStoreProduct(raw: StoreProductRaw): WooProduct | null {
   if (typeof raw.id !== 'number' || !raw.name || !raw.permalink) return null
   const sizeTerm = attrTerm(raw.attributes, 'pa_size')
   const tcTerm = attrTerm(raw.attributes, 'pa_thread-count')
+  const imageUrls = galleryUrlsFrom(raw.images)
+  const imageUrl = imageUrls[0] ?? null
+  let size = sizeTerm?.name?.trim() || null
+  let sizeSlug = sizeTerm?.slug?.trim().toLowerCase() || null
+  const blurb = catalogueBlurb(raw.short_description, raw.description, BLURB_MAX)
+  if (!sizeSlug) {
+    const inferred = inferSize({
+      sku: raw.sku,
+      categories: raw.categories,
+      text: plainText(`${raw.short_description ?? ''} ${raw.description ?? ''}`),
+    })
+    if (inferred) {
+      size = inferred.size
+      sizeSlug = inferred.sizeSlug
+    }
+  }
   return {
     id: raw.id,
     name: raw.name,
     permalink: raw.permalink,
     priceLabel: formatStorePrice(raw.prices),
     priceAmount: storePriceAmount(raw.prices),
-    size: sizeTerm?.name?.trim() || null,
-    sizeSlug: sizeTerm?.slug?.trim().toLowerCase() || null,
+    size,
+    sizeSlug,
     threadCount: tcTerm?.name?.trim() || null,
     inStock: raw.is_in_stock !== false,
+    imageUrl,
+    imageUrls,
+    sku: raw.sku?.trim() || null,
+    blurb,
+    included: includedItemsFrom(raw.short_description, raw.description),
   }
 }
 
 export function formatProductExcerpt(product: WooProduct): string {
   const parts = [
+    `id:${product.id}`,
     product.name,
+    product.sku ? `SKU: ${product.sku}` : null,
     product.size ? `Size: ${product.size}` : null,
     product.threadCount ? product.threadCount : null,
     product.priceLabel,
@@ -203,4 +266,25 @@ export async function fetchStoreProductPage(
 /** Lightweight connectivity probe used when saving the store URL. */
 export async function probeStoreApi(storeUrl: string): Promise<void> {
   await searchProducts({ storeUrl, perPage: 1, timeoutMs: 10_000 })
+}
+
+/** Fetch one product by id (Store API). */
+export async function fetchStoreProductById(args: {
+  storeUrl: string
+  productId: number
+  timeoutMs?: number
+}): Promise<WooProduct | null> {
+  const storeUrl = normalizeStoreUrl(args.storeUrl)
+  await assertStoreUrlDeliverable(storeUrl)
+  const url = `${storeUrl}/wp-json/wc/store/v1/products/${args.productId}`
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(args.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    redirect: 'manual',
+  })
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(`WooCommerce Store API returned ${res.status}`)
+  const json = (await res.json().catch(() => null)) as StoreProductRaw | null
+  return json ? mapStoreProduct(json) : null
 }

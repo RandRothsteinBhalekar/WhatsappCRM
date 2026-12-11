@@ -53,6 +53,7 @@ export function toNetworkError(err: unknown): AiError {
   return new AiError(t('ai.unreachable', { message: msg }), {
     code: 'network_error',
     status: 502,
+    retryable: true,
   })
 }
 
@@ -92,6 +93,9 @@ export async function providerHttpError(
     // Surface an auth failure as 401 so the settings "Test key" button
     // can show "invalid key"; everything else is an upstream 502.
     status: code === 'invalid_key' ? 401 : 502,
+    // Upstream server errors (Gemini "overloaded", 500, 503) often clear
+    // within seconds; client errors (4xx) do not.
+    retryable: status >= 500,
   })
 }
 

@@ -45,6 +45,7 @@ export function fixtureProduct(
     sizeSlug,
     threadCount: null,
     inStock,
+    imageUrl: `https://cdn.example/products/${id}.jpg`,
   }
 }
 
