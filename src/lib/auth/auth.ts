@@ -63,6 +63,7 @@ export const auth = betterAuth({
     localOrigin,
     "http://localhost:3000",
     "http://127.0.0.1:3000",
+    "https://crm.bajajhomeandliving.com.au",
     "https://*.ngrok-free.app",
     "https://*.ngrok-free.dev",
     "https://*.ngrok.app",
