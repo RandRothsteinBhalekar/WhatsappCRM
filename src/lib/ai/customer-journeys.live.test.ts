@@ -44,6 +44,8 @@ interface Expectation {
   size?: string
   colors?: string[]
   types?: ProductType[]
+  /** When true, linked items must match `types` exactly (no quilt-cover soft match). */
+  strictTypes?: boolean
   /** The same correct sentence may be repeated when the customer asks again. */
   allowSameReply?: boolean
   maxPrice?: number

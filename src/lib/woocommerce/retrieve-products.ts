@@ -653,6 +653,40 @@ export function resolveAnchor(
 }
 
 /**
+ * The customer pointed at one matched colourway ("this design only", or a
+ * swipe-reply to the photo that named it). Other colours of the design
+ * are a different product.
+ */
+function selectExactColorway(
+  items: CatalogueItem[],
+  anchor: CatalogueItem,
+  plan: PlannedQuery,
+): CatalogueSelection {
+  const design = normalizeName(anchor.design)
+  const color = (anchor.colorName ?? '').toLowerCase()
+  const same = items.filter(
+    (i) => normalizeName(i.design) === design && (i.colorName ?? '').toLowerCase() === color,
+  )
+  const pool = same.length > 0 ? same : [anchor]
+  const sized =
+    plan.sizeSlugs.length > 0
+      ? pool.filter((i) => i.sizeSlug != null && plan.sizeSlugs.includes(i.sizeSlug))
+      : pool
+  const facts = [`The customer wants ${anchor.name}. Recommend only this colourway.`]
+  if (plan.sizeSlugs.length > 0 && sized.length === 0) {
+    facts.push(
+      `${anchor.name} is not available in ${joinOr(plan.sizeSlugs.map(sizeLabel))}. Available in: ${sizesLine(pool) || 'no current sizes'}.`,
+    )
+  }
+  return {
+    items: inStockFirst(sized.length > 0 ? sized : pool).slice(0, MAX_EXCERPTS),
+    facts,
+    match: plan.sizeSlugs.length > 0 && sized.length === 0 ? 'partial' : 'exact',
+    headline: `Here is ${anchor.name}:`,
+  }
+}
+
+/**
  * Relation question about a known product. The anchor's type and size are
  * kept unless this turn states its own; the relation decides the core
  * filter. An empty core is an honest miss: a fact that says so, plus the
@@ -1099,6 +1133,18 @@ export function selectFromCatalogue(
   }
 
   if (plan.relation) return selectRelation(items, plan, opts)
+
+  if (
+    plan.intent === 'search' &&
+    plan.anchorRef &&
+    !plan.relation &&
+    !plan.photo &&
+    plan.designs.length === 0 &&
+    plan.colors.length === 0
+  ) {
+    const anchor = resolveAnchor(items, plan.anchorRef, opts.anchorUrls ?? [])
+    if (anchor) return selectExactColorway(items, anchor, plan)
+  }
 
   if (plan.photo && plan.intent === 'search') {
     const res = runFilters(items, [sizeStep, typeStep, designStep, piecesStep, priceStep])

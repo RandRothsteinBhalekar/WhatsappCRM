@@ -199,6 +199,51 @@ describe('finalizeOutbound', () => {
     expect(out.images.map((i) => i.item.id)).not.toContain(crimson.id)
   })
 
+  it('names the attached match when the model named a different product', () => {
+    const raw =
+      'This looks like our Meadow Blossom Drift 5-Piece Set – Desert Bloom. Would you like to see similar designs?'
+    const out = finalizeOutbound({
+      text: raw,
+      retrieval: retrieval([leafora], {
+        turns: [
+          'Customer sent a product photo. Caption: In this pattern and color?\n' +
+            '[Photo looks like: Colour: cream; Pattern: floral]\n' +
+            `[Closest catalogue match: ${leafora.name}]`,
+        ],
+        photoMatchIds: [leafora.id],
+        patch: (p) => {
+          p.photo = { colors: ['beige'], patterns: ['floral'], matchNames: [leafora.name] }
+        },
+      }),
+      sentPhotoUrls: [gridline.permalink],
+    })
+    expect(out.images).toHaveLength(1)
+    expect(out.images[0].item.id).toBe(leafora.id)
+    expect(out.text).toContain(leafora.name)
+    expect(out.text).not.toContain('Meadow Blossom')
+    expect(out.text).not.toBe(PHOTOS_ALREADY_SENT)
+  })
+
+  it('names the match with its link when that product has no image', () => {
+    const noImage = { ...leafora, imageUrl: null }
+    const out = finalizeOutbound({
+      text: 'Those are the photos above. Would you like to see other designs?',
+      retrieval: retrieval([noImage], {
+        turns: ['Customer sent a product photo. Caption: This design?'],
+        photoMatchIds: [noImage.id],
+        patch: (p) => {
+          p.photo = { colors: ['teal'], patterns: ['botanical'], matchNames: [noImage.name] }
+        },
+      }),
+      sentPhotoUrls: [gridline.permalink],
+    })
+    expect(out.images).toHaveLength(0)
+    expect(out.text).toContain(noImage.name)
+    expect(out.text).toContain(noImage.permalink)
+    expect(out.text).toContain(noImage.priceLabel)
+    expect(out.text).not.toBe(PHOTOS_ALREADY_SENT)
+  })
+
   it('points to photos above when every candidate was already sent', () => {
     const out = finalizeOutbound({
       text: 'pics please',

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { buildSnapshot } from './catalogue'
 import { fixtureProduct } from './catalogue-fixtures'
 import { includedItemsFrom, includesQuiltCoverFrom } from './infer-size'
-import { formatMatchLine } from './photo-match-line'
+import { formatMatchLine, formatQuoteLine } from './photo-match-line'
 import { planConversation } from './query-planner'
 import { formatCatalogueExcerpt, selectFromCatalogue } from './retrieve-products'
 
@@ -120,5 +120,71 @@ describe('photo matching in product selection', () => {
 
   it('without a match line, the plan carries no match names', () => {
     expect(run([PHOTO]).plan.photo?.matchNames).toBeUndefined()
+  })
+
+  it('sells the matched colourway when the customer says this design only', () => {
+    const sage = 'Leafora Serenity 7-Piece Set – Sage Whisper'
+    const marigold = 'Leafora Serenity 7-Piece Set – Marigold Ember'
+    const snap = buildSnapshot(
+      'https://shop.example',
+      [
+        fixtureProduct(21, sage, 'super-king', 165),
+        fixtureProduct(22, marigold, 'super-king', 165),
+        fixtureProduct(23, sage, 'queen', 145),
+      ],
+      0,
+    )
+    const photo =
+      'Customer sent a product photo. Caption: This design? ' +
+      '[Photo looks like: Type: quilt cover set; Colour: teal; Pattern: white botanical leaf] ' +
+      formatMatchLine([sage])
+    const follow = `${formatQuoteLine(photo)}\nNo I want this design only`
+    const plan = planConversation([photo, follow], { designs: snap.designs })
+    const selection = selectFromCatalogue(snap.items, plan, { customerTurns: [photo, follow] })
+    expect(plan.colors).toEqual([])
+    expect(plan.designs).toEqual([])
+    expect(plan.anchorRef).toContain('Sage Whisper')
+    expect(selection.items.map((i) => i.colorName)).not.toContain('Marigold Ember')
+    expect(selection.items.every((i) => i.name === sage)).toBe(true)
+    expect(selection.items.map((i) => i.sizeSlug).sort()).toEqual(['queen', 'super-king'])
+  })
+
+  it('keeps that colourway when the follow-up only changes size', () => {
+    const sage = 'Leafora Serenity 7-Piece Set – Sage Whisper'
+    const marigold = 'Leafora Serenity 7-Piece Set – Marigold Ember'
+    const snap = buildSnapshot(
+      'https://shop.example',
+      [
+        fixtureProduct(21, sage, 'super-king', 165),
+        fixtureProduct(22, marigold, 'super-king', 165),
+        fixtureProduct(23, sage, 'queen', 145),
+      ],
+      0,
+    )
+    const photo =
+      'Customer sent a product photo. Caption: This design? ' +
+      '[Photo looks like: Type: quilt cover set; Colour: teal; Pattern: white botanical leaf] ' +
+      formatMatchLine([sage])
+    const follow = `${formatQuoteLine(photo)}\nDo you have it in queen?`
+    const plan = planConversation([photo, follow], { designs: snap.designs })
+    const selection = selectFromCatalogue(snap.items, plan, { customerTurns: [photo, follow] })
+    expect(plan.sizeSlugs).toEqual(['queen'])
+    expect(plan.colors).toEqual([])
+    expect(selection.items.map((i) => i.name)).toEqual([sage])
+    expect(selection.items[0]?.sizeSlug).toBe('queen')
+  })
+
+  it('searches the new colour instead of locking the old colourway', () => {
+    const sage = 'Leafora Serenity 7-Piece Set – Sage Whisper'
+    const snap = buildSnapshot('https://shop.example', [fixtureProduct(21, sage, 'super-king', 165)], 0)
+    const photo =
+      'Customer sent a product photo. Caption: This design? ' +
+      '[Photo looks like: Colour: teal; Pattern: botanical leaf] ' +
+      formatMatchLine([sage])
+    const follow = `${formatQuoteLine(photo)}\nNeed in lavender?`
+    const plan = planConversation([photo, follow], { designs: snap.designs })
+    expect(plan.colors).toEqual(['purple'])
+    expect(plan.designs).toContain('Leafora Serenity')
+    expect(plan.anchorRef ?? '').not.toContain('Sage Whisper')
   })
 })

@@ -47,7 +47,15 @@ export function buildPhotoIntro(args: PhotoIntroArgs): string {
   const n = images.length
   if (n === 0) return PHOTO_INTRO_FALLBACK
 
-  if (photoMatch || plan.photo) {
+  if (photoMatch) {
+    const name = images[0]?.name || 'this design'
+    const sizeKnown = (plan.sizeSlugs?.length ?? 0) > 0
+    return sizeKnown
+      ? `This looks like our ${name}.`
+      : `This looks like our ${name}. Which size do you need?`
+  }
+
+  if (plan.photo) {
     const name = images[0]?.design || images[0]?.name || 'this design'
     return `This looks like our ${name}. Would you like to see similar designs?`
   }
@@ -66,6 +74,19 @@ export function buildPhotoIntro(args: PhotoIntroArgs): string {
   const size = sizeLabel(plan.sizeSlugs)
   if (size) return `Here are ${n} options in ${size}:`
   return n === 1 ? 'Here is a product photo:' : `Here are ${n} product photos:`
+}
+
+/**
+ * Text reply for a matched product that has no image to send. The name,
+ * size, price and link are the sale; a missing size is the only question.
+ */
+export function photoMatchText(item: CatalogueItem, sizeKnown: boolean): string {
+  const detail = [item.size, item.priceLabel, item.inStock ? null : 'Out of stock']
+    .filter(Boolean)
+    .join(' — ')
+  const lines = [`This looks like our ${item.name}.`, detail, item.permalink].filter(Boolean)
+  if (!sizeKnown) lines.push('Which size do you need?')
+  return lines.join('\n')
 }
 
 function sizeLabel(slugs: readonly string[] | undefined): string | null {

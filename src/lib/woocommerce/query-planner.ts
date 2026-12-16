@@ -498,7 +498,11 @@ function analyseTurn(raw: string, opts: PlanOptions): TurnSignals {
     sizeSlugs.length === 0 && SIZE_WORD_RE.test(captionOnly) && FACET_QUESTION_RE.test(captionOnly)
   const asksBrowse = mixed || BROWSE_RE.test(captionOnly)
   const relationKind = relationKindOf(captionOnly, sizeSlugs.length > 0)
-  const wantsPhotos = WANTS_PHOTOS_RE.test(captionOnly)
+  // The stored line "Customer sent a product photo" is not the customer
+  // asking to be shown pictures. Only their caption counts.
+  const wantsPhotos = WANTS_PHOTOS_RE.test(
+    captionOnly.replace(/Customer sent a product photo\.?\s*(?:Caption:\s*)?/gi, ' '),
+  )
   const pillowOnly =
     PILLOW_ONLY_RE.test(captionOnly) &&
     !types.includes('quilt_cover') &&
@@ -645,7 +649,19 @@ export function planConversation(turns: string[], opts: PlanOptions = {}): Plann
 
   const signals = recent.map((t) => analyseTurn(t, opts))
   const anchorRef = anchorRefFor(signals)
-  const relation = relationFor(signals[signals.length - 1], anchorRef)
+  const lastSignal = signals[signals.length - 1]
+  // A swipe-reply to a matched photo that does not ask for a new colour or
+  // another design means that colourway. "In queen" is a size of it, not a
+  // relation that widens to every colour of the design.
+  const locksMatchedColorway =
+    lastSignal.quotedMatchNames.length > 0 &&
+    lastSignal.colors.length === 0 &&
+    !lastSignal.asksOrder &&
+    lastSignal.relationKind !== 'other_design' &&
+    lastSignal.relationKind !== 'other_color' &&
+    lastSignal.relationKind !== 'similar' &&
+    lastSignal.relationKind !== 'cheaper'
+  const relation = locksMatchedColorway ? null : relationFor(lastSignal, anchorRef)
   if (relation) {
     // "Same colour, different pattern" is not a colour list or a browse. The
     // anchor product drives the search, so those words do not set intents.
@@ -718,6 +734,17 @@ export function planConversation(turns: string[], opts: PlanOptions = {}): Plann
 
   state.wantsPhotos = last.wantsPhotos
   state.unsupportedProduct = last.unsupportedProduct
+
+  // The match line already chose the colourway. A vision word such as
+  // "teal" must not filter that product out of its own family.
+  if (locksMatchedColorway) {
+    state.anchorRef = last.quotedMatchNames[0]
+    state.designs = []
+    state.colors = []
+    state.photo = null
+    state.intent = 'search'
+    return state
+  }
 
   // Swipe-reply to a photo with a closest match: identify that product
   // (design name from the match) when the customer asks what it is.

@@ -14,7 +14,7 @@ import type { Embedder } from './embedder'
 import type { StoredCrop, VectorStore } from './vector-store'
 
 /** Gap between two Lab colours that counts as "completely different". */
-const COLOR_SCALE = 30
+export const COLOR_SCALE = 30
 /**
  * Colour is stored and measured, but not added to the visual score by default.
  * In the live sweep any weight above zero hurt: a customer's colour reading
@@ -204,11 +204,22 @@ export async function photoQueryFrom(
 export interface VisualMatch {
   key: string
   item: CatalogueItem
+  /** Image and crop of the best embedding pair. Colour is not part of this score. */
   imageUrl: string
   crop: CropName
   score: number
   similarity: number
   colorSimilarity: number
+  /** Smallest deltaE across crop pairs. Independent of the embedding-winning pair. */
+  colorDelta: number
+  /** Crop with that smallest deltaE. This is the tile the vision model should see. */
+  colorCrop: CropName
+  colorImageUrl: string
+}
+
+/** True when the closest crop is not a different ground colour. */
+export function passesColorGate(delta: number): boolean {
+  return delta <= COLOR_SCALE
 }
 
 export interface RankOptions {
@@ -238,19 +249,37 @@ export function rankByImage(
       for (const q of query.crops) {
         for (const r of crops) {
           const similarity = dot(q.embedding, r.embedding)
-          const colorSimilarity = Math.max(0, 1 - deltaE(q.lab, r.lab) / COLOR_SCALE)
+          const delta = deltaE(q.lab, r.lab)
+          const colorSimilarity = Math.max(0, 1 - delta / COLOR_SCALE)
           const score = similarity + weight * colorSimilarity
           const current = best.get(key)
-          if (!current || score > current.score) {
+          if (!current) {
             best.set(key, {
               key,
-              item: current?.item ?? item,
+              item,
               imageUrl: url,
               crop: r.crop,
               score,
               similarity,
               colorSimilarity,
+              colorDelta: delta,
+              colorCrop: r.crop,
+              colorImageUrl: url,
             })
+            continue
+          }
+          // The first item of the group stays; a later size must not replace it.
+          if (score > current.score) {
+            current.imageUrl = url
+            current.crop = r.crop
+            current.score = score
+            current.similarity = similarity
+            current.colorSimilarity = colorSimilarity
+          }
+          if (delta < current.colorDelta) {
+            current.colorDelta = delta
+            current.colorCrop = r.crop
+            current.colorImageUrl = url
           }
         }
       }

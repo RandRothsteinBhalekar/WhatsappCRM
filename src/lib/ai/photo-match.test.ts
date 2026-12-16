@@ -4,7 +4,7 @@ import { buildSnapshot, type CatalogueSnapshot } from '../woocommerce/catalogue'
 import type { WooProduct } from '../woocommerce/store-api'
 import { renderTile } from '../visual/contact-sheet'
 import { l2Normalize, type Embedder } from '../visual/embedder'
-import { resetVisualIndexes } from '../visual/visual-index'
+import { COLOR_SCALE, resetVisualIndexes } from '../visual/visual-index'
 import type { StoredCrop, VectorStore } from '../visual/vector-store'
 import type { RgbImage } from '../visual/crops'
 import type { AiConfig } from './types'
@@ -160,6 +160,31 @@ describe('matchCataloguePhoto', () => {
     expect(result.visual[0].item.name).toContain('Sage Green')
     expect(result.shortlist[0].item.name).toContain('Sage Green')
     expect(result.shortlist[0].from).toBe('visual')
+  })
+
+  it('keeps a far ground colour off the sheet and out of the pick', async () => {
+    const yellowUrl = `${STORE}/img/marigold.png`
+    const yellow = [240, 210, 20] as [number, number, number]
+    const images = {
+      [SAGE_URL]: await png(SAGE),
+      [GREY_URL]: await png(GREY),
+      [SLATE_URL]: await png(SLATE),
+      [yellowUrl]: await png(yellow),
+    }
+    const snapshot = snapshotOf([
+      ...CATALOGUE,
+      product(4, 'Leafora Serenity 7-Piece Set – Marigold Ember', yellowUrl),
+    ])
+    const pick = vi.fn(async (sent: PickArgs) => ({
+      picks: Array.from({ length: sent.tileCount }, (_, i) => i + 1),
+    }))
+    const result = await matchCataloguePhoto(args(await depsFor({ images, pick }), snapshot))
+    const names = result.shortlist.map((s) => s.item.name)
+    expect(names).not.toContain('Leafora Serenity 7-Piece Set – Marigold Ember')
+    expect(result.matches.map((m) => m.name)).not.toContain('Leafora Serenity 7-Piece Set – Marigold Ember')
+    const far = result.visual.find((v) => v.item.name.includes('Marigold'))
+    expect(far?.colorDelta).toBeGreaterThan(COLOR_SCALE)
+    expect(result.shortlist[0]?.crop).toBeTruthy()
   })
 
   it('with no pick, names no product even when the visual leader is clear', async () => {

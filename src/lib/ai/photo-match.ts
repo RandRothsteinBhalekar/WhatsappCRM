@@ -28,6 +28,7 @@ import {
   ensureVisualIndex,
   groupKeyOf,
   imageUrlsOf,
+  passesColorGate,
   photoQueryFrom,
   rankByImage,
   visualIndexRows,
@@ -243,17 +244,31 @@ export async function matchCataloguePhoto(args: MatchPhotoArgs): Promise<PhotoMa
       }).items.slice(0, TEXT_TOP)
     : []
 
-  // Shortlist: visual groups first (their best crop), then text-tier products not already listed.
+  // Shortlist: colour-plausible visual groups first (the crop whose cloth is
+  // closest to the photo, not the embedding-winning crop), walking past far
+  // colours so they do not take a tile. Then text-tier products that are not
+  // already listed and do not fail the same colour gate.
+  const byKey = new Map(visual.map((v) => [v.key, v]))
   const shortlist: ShortlistEntry[] = []
   const seen = new Set<string>()
-  for (const v of visual.slice(0, VISUAL_TOP)) {
+  for (const v of visual) {
+    if (shortlist.length >= VISUAL_TOP) break
+    if (!passesColorGate(v.colorDelta)) continue
     if (seen.has(v.key)) continue
     seen.add(v.key)
-    shortlist.push({ item: v.item, key: v.key, from: 'visual', imageUrl: v.imageUrl, crop: v.crop })
+    shortlist.push({
+      item: v.item,
+      key: v.key,
+      from: 'visual',
+      imageUrl: v.colorImageUrl,
+      crop: v.colorCrop,
+    })
   }
   for (const item of textItems) {
     const key = groupKeyOf(item)
     if (seen.has(key)) continue
+    const measured = byKey.get(key)
+    if (measured && !passesColorGate(measured.colorDelta)) continue
     seen.add(key)
     shortlist.push({ item, key, from: 'text', imageUrl: null, crop: null })
   }
@@ -307,6 +322,8 @@ export async function matchCataloguePhoto(args: MatchPhotoArgs): Promise<PhotoMa
     for (const n of picks) {
       const entry = ok[n - 1]?.entry
       if (!entry || keys.has(entry.key)) continue
+      const measured = byKey.get(entry.key)
+      if (measured && !passesColorGate(measured.colorDelta)) continue
       keys.add(entry.key)
       matches.push(entry.item)
     }

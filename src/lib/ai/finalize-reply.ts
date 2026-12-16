@@ -14,6 +14,7 @@ import {
   PHOTOS_ALREADY_SENT,
   buildPhotoIntro,
   isThinPhotoIntro,
+  photoMatchText,
   productImageCaption,
   stripImagedProducts,
 } from './product-images'
@@ -305,11 +306,16 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
 
   imagedItems = dedupeItems(imagedItems)
 
-  // Never re-send a photo already delivered in this chat.
-  const resentPicks = imagedItems.filter((i) => sentPhotos.has(normalizePermalink(i.permalink)))
-  imagedItems = imagedItems.filter(
-    (i) => !sentPhotos.has(normalizePermalink(i.permalink)),
-  )
+  // A new customer photo is a reason to show the matched product again.
+  // "Pics please" still must not repeat a photo already in the chat.
+  const resentPicks = isPhotoMatchTurn
+    ? []
+    : imagedItems.filter((i) => sentPhotos.has(normalizePermalink(i.permalink)))
+  if (!isPhotoMatchTurn) {
+    imagedItems = imagedItems.filter(
+      (i) => !sentPhotos.has(normalizePermalink(i.permalink)),
+    )
+  }
 
   const eligiblePool = args.retrieval.items.filter((i) =>
     sizeAllowed(i, sizeSlugs, Boolean(plan.comforterExplicit)),
@@ -378,8 +384,18 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
 
   imagedItems = dedupeItems(imagedItems).slice(0, MAX_IMAGE_PRODUCTS)
 
-  // Wanted photos but every candidate was already sent.
-  if (wantsPhotos && imagedItems.length === 0 && sentPhotos.size > 0) {
+  const sizeKnown = sizeSlugs.length > 0
+  // The match has no image. Name it with its price and link anyway.
+  if (isPhotoMatchTurn && imagedItems.length === 0) {
+    const named = photoMatchIds
+      .map((id) => byId.get(id))
+      .filter((i): i is CatalogueItem => Boolean(i))
+    if (named.length > 0) text = photoMatchText(named[0], sizeKnown)
+  }
+
+  // Wanted photos but every candidate was already sent. A customer photo
+  // is about the new picture, not whatever was sent earlier in the chat.
+  if (wantsPhotos && imagedItems.length === 0 && sentPhotos.size > 0 && !plan.photo) {
     return {
       text: PHOTOS_ALREADY_SENT,
       images: [],
@@ -433,6 +449,16 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
       headline: args.retrieval.headline,
       images: imagedItems,
       photoMatch: isPhotoMatchTurn,
+    })
+  }
+  // The sentence names the product in the photo. A model line that names
+  // a different design is discarded.
+  if (isPhotoMatchTurn && imagedItems.length > 0) {
+    text = buildPhotoIntro({
+      plan,
+      headline: args.retrieval.headline,
+      images: imagedItems,
+      photoMatch: true,
     })
   }
   // Every photo the model picked was already sent, so none go out. An intro

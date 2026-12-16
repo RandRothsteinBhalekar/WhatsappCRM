@@ -483,8 +483,23 @@ describe('planConversation — human follow-ups', () => {
       designs: ['Vintage Ink Bloom', 'Heritage Motif'],
     })
     expect(plan.intent).toBe('search')
-    expect(plan.designs).toContain('Vintage Ink Bloom')
+    expect(plan.anchorRef).toContain('Rosewood Petal')
+    expect(plan.designs).toEqual([])
+    expect(plan.colors).toEqual([])
     expect(plan.photo).toBeFalsy()
+  })
+
+  it('does not treat the photo system line as a request for photos', () => {
+    const plan = planConversation([
+      'Customer sent a product photo. Caption: This design?\n\n' +
+        '[Photo looks like: Type: quilt cover set; Colour: teal; Pattern: white botanical leaf]\n' +
+        '[Closest catalogue match: Leafora Serenity 7-Piece Set – Sage Whisper]',
+    ])
+    expect(plan.wantsPhotos).toBe(false)
+    expect(plan.photo?.matchNames).toEqual(['Leafora Serenity 7-Piece Set – Sage Whisper'])
+    expect(
+      planConversation(['Customer sent a product photo. Caption: send photos of this']).wantsPhotos,
+    ).toBe(true)
   })
 
   it('treats "different products?" as other_design so shown designs can be excluded', () => {

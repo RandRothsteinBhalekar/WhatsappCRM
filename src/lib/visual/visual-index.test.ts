@@ -5,6 +5,7 @@ import type { WooProduct } from '../woocommerce/store-api'
 import { INDEX_CROPS, QUERY_CROPS, cropImage, type RgbImage } from './crops'
 import { l2Normalize, type Embedder } from './embedder'
 import {
+  COLOR_SCALE,
   ensureVisualIndex,
   groupKeyOf,
   photoQueryFrom,
@@ -188,6 +189,32 @@ describe('visual index', () => {
     expect(ranked[0].item.name).toContain('Sage Green')
     expect(ranked[0].score).toBeGreaterThan(ranked[1].score)
     expect(ranked[0].colorSimilarity).toBeGreaterThan(ranked[1].colorSimilarity)
+    expect(ranked[0].colorDelta).toBeLessThanOrEqual(COLOR_SCALE)
+    expect(ranked[0].colorCrop).toBeTruthy()
+  })
+
+  it('records the closest cloth colour separately from the embedding score', async () => {
+    const yellowUrl = `${STORE}/img/marigold.png`
+    const images: Record<string, Buffer> = {
+      [SAGE_URL]: await png(SAGE),
+      [yellowUrl]: await png([240, 210, 20]),
+    }
+    const fetchImage = async (url: string) => images[url] ?? null
+    const store = memoryStore()
+    const items = [
+      product(1, 'Heritage Motif 7-Piece Set – Sage Green', [SAGE_URL]),
+      product(4, 'Leafora Serenity 7-Piece Set – Marigold Ember', [yellowUrl]),
+    ]
+    const embedder = fakeEmbedder()
+    await ensureVisualIndex({ storeUrl: STORE, items, store, embedder, fetchImage })
+    const query = await photoQueryFrom(await cropImage(await png(SAGE), QUERY_CROPS), embedder)
+    const ranked = rankByImage(visualIndexRows(STORE, embedder.model), items, query)
+    const sage = ranked.find((r) => r.item.name.includes('Sage'))
+    const yellow = ranked.find((r) => r.item.name.includes('Marigold'))
+    expect(sage?.colorDelta).toBeLessThanOrEqual(COLOR_SCALE)
+    expect(yellow?.colorDelta).toBeGreaterThan(COLOR_SCALE)
+    expect(sage?.colorCrop).toBeTruthy()
+    expect(yellow?.colorImageUrl).toContain('marigold')
   })
 
   it('returns one entry per design and colour group', async () => {
