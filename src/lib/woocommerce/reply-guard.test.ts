@@ -228,6 +228,41 @@ describe('guardProductReply', () => {
   })
 })
 
+describe('guardProductReply — sold out', () => {
+  const SOLD_OUT = retrievalFor(['Herbarium Bloom in queen'])
+  const soldOutUrl = SOLD_OUT.items.find((i) => !i.inStock)!.permalink
+
+  it('retries when the draft presents sold-out products as available', () => {
+    const out = guardProductReply({
+      text: `Here is Herbarium Bloom in Queen: ${soldOutUrl}`,
+      retrieval: SOLD_OUT,
+      previousAssistant: null,
+      allowRetry: true,
+    })
+    expect(out).toMatchObject({ action: 'retry', reason: 'sold_out' })
+  })
+
+  it('puts the sold-out note first when the retry still does not say so', () => {
+    const out = guardProductReply({
+      text: `Here is Herbarium Bloom in Queen: ${soldOutUrl}`,
+      retrieval: SOLD_OUT,
+      previousAssistant: null,
+      allowRetry: false,
+    })
+    expect(out.action).toBe('send')
+    if (out.action === 'send') {
+      expect(out.text.startsWith(SOLD_OUT.soldOutNote!)).toBe(true)
+      expect(out.text).toContain(soldOutUrl)
+    }
+  })
+
+  it('sends a draft that already says it is out of stock', () => {
+    const text = `Sorry, Herbarium Bloom is out of stock in Queen right now. I can let you know when it is back.`
+    const out = guardProductReply({ text, retrieval: SOLD_OUT, previousAssistant: null, allowRetry: true })
+    expect(out.action).toBe('send')
+  })
+})
+
 describe('buildProductListReply', () => {
   it('uses the retrieval headline and shows size per line', () => {
     const text = buildProductListReply(ORANGE)

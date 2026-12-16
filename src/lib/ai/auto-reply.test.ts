@@ -184,6 +184,9 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
   })
 
   it('enrolls a restock waitlist and strips the sentinel before send', async () => {
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'Notify me when Herbarium is back' },
+    ])
     h.retrieveCatalogue.mockResolvedValue(retrieval(['Notify me for Herbarium']))
     h.generateReply.mockResolvedValue({
       text: 'Sure! [[WAITLIST:14]] We will notify you.',
@@ -198,6 +201,23 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
         text: 'Sure! We will notify you.',
       }),
     )
+  })
+
+  it('does not enroll or claim a waitlist signup the customer did not ask for', async () => {
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'I want the Herbarium set' },
+    ])
+    h.retrieveCatalogue.mockResolvedValue(retrieval(['I want the Herbarium set']))
+    h.generateReply.mockResolvedValue({
+      text: "Herbarium is out of stock, but I've added you to the waitlist! [[WAITLIST:14]]",
+      handoff: false,
+    })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.enrollStockWaitlist).not.toHaveBeenCalled()
+    const sent = h.engineSendText.mock.calls[0][0].text as string
+    expect(sent.startsWith('Herbarium is out of stock!')).toBe(true)
+    expect(sent).toContain("Would you like me to let you know when it's back in stock?")
+    expect(sent).not.toMatch(/added you/i)
   })
 
   it('sends product images and strips IMAGE sentinels before text send', async () => {
@@ -378,20 +398,16 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     )
   })
 
-  it('hands off when inventory is refused and the catalogue is empty', async () => {
+  it('does not pause a thank-you when the model refuses inventory', async () => {
     h.retrieveCatalogue.mockResolvedValue({ ...retrieval(['Thanks!']), configured: true })
     h.generateReply.mockResolvedValue({
       text: 'I am unable to access the live inventory right now.',
       handoff: false,
     })
     await dispatchInboundToAiReply(ARGS)
-    // Confirmation only — no product reply.
-    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+    expect(h.state.updatePayload?.ai_autoreply_disabled).not.toBe(true)
     expect(h.engineSendText).toHaveBeenCalledWith(
-      expect.objectContaining({ text: expect.stringMatching(/team|someone/i) }),
-    )
-    expect(h.state.updatePayload).toEqual(
-      expect.objectContaining({ ai_autoreply_disabled: true }),
+      expect.objectContaining({ text: expect.stringMatching(/can't confirm|size or product/i) }),
     )
   })
 
@@ -584,6 +600,9 @@ describe('dispatchInboundToAiReply — serialization', () => {
 
 describe('dispatchInboundToAiReply — handoff', () => {
   it('disables auto-reply, writes a summary, and confirms handoff to the customer', async () => {
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'I want to speak to a person' },
+    ])
     h.generateReply.mockResolvedValue({ text: '', handoff: true })
     await dispatchInboundToAiReply(ARGS)
     expect(h.engineSendText).toHaveBeenCalledTimes(1)
@@ -600,6 +619,9 @@ describe('dispatchInboundToAiReply — handoff', () => {
   })
 
   it('routes to the configured handoff agent on handoff', async () => {
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'I want to speak to a person' },
+    ])
     h.loadAiConfig.mockResolvedValue(aiConfig({ handoffAgentId: 'agent-7' }))
     h.generateReply.mockResolvedValue({ text: '', handoff: true })
     await dispatchInboundToAiReply(ARGS)

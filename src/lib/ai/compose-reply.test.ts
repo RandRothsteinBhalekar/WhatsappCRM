@@ -115,6 +115,87 @@ describe('composeGroundedReply — design-list browse', () => {
     expect(reply.text).toContain(retrieval.items[0].permalink)
   })
 
+  it('answers from the catalogue instead of pausing when the model declines a product search twice', async () => {
+    const turn = 'Heritage Motif in king, any with stars or animals on it?'
+    const plan = planConversation([turn], { designs: snap.designs })
+    const sel = selectFromCatalogue(snap.items, plan)
+    h.retrieveCatalogue.mockResolvedValue({
+      configured: true,
+      plan,
+      ...sel,
+      excerpts: sel.items.map((item) => item.name),
+      isKnownPermalink: snap.isKnownPermalink,
+    })
+    h.generateReply.mockResolvedValue({ text: '[[HANDOFF]]', handoff: true, usage: null })
+
+    const reply = await composeGroundedReply({
+      db: {} as never,
+      accountId: 'acct',
+      config,
+      messages: [{ role: 'user', content: turn }],
+      mode: 'auto_reply',
+    })
+
+    expect(plan.intent).toBe('search')
+    expect(sel.match).toBe('exact')
+    expect(reply.handoff).toBe(false)
+    expect(reply.outcome).toBe('fallback')
+    expect(reply.text).toContain(sel.items[0].permalink)
+    expect(h.generateReply).toHaveBeenCalledTimes(2)
+  })
+
+  it('still pauses on a bulk order instead of sending a product list', async () => {
+    const turn = 'I need 20 queen comforters, any bulk price?'
+    const plan = planConversation([turn], { designs: snap.designs })
+    const sel = selectFromCatalogue(snap.items, plan)
+    h.retrieveCatalogue.mockResolvedValue({
+      configured: true,
+      plan,
+      ...sel,
+      excerpts: sel.items.map((item) => item.name),
+      isKnownPermalink: snap.isKnownPermalink,
+    })
+    h.generateReply.mockResolvedValue({ text: '[[HANDOFF]]', handoff: true, usage: null })
+
+    const reply = await composeGroundedReply({
+      db: {} as never,
+      accountId: 'acct',
+      config,
+      messages: [{ role: 'user', content: turn }],
+      mode: 'auto_reply',
+    })
+
+    expect(plan.intent).toBe('search')
+    expect(reply.handoff).toBe(true)
+    expect(reply.handoffReason).toBe('team_only')
+    expect(h.generateReply).not.toHaveBeenCalled()
+  })
+
+  it('still drafts a bulk order reply for the agent', async () => {
+    const turn = 'Wholesale pricing for 50 queen comforters?'
+    const plan = planConversation([turn], { designs: snap.designs })
+    const sel = selectFromCatalogue(snap.items, plan)
+    h.retrieveCatalogue.mockResolvedValue({
+      configured: true,
+      plan,
+      ...sel,
+      excerpts: sel.items.map((item) => item.name),
+      isKnownPermalink: snap.isKnownPermalink,
+    })
+    h.generateReply.mockResolvedValue({ text: 'Our team will send wholesale pricing shortly.', handoff: false, usage: null })
+
+    const reply = await composeGroundedReply({
+      db: {} as never,
+      accountId: 'acct',
+      config,
+      messages: [{ role: 'user', content: turn }],
+      mode: 'draft',
+    })
+
+    expect(reply.handoff).toBe(false)
+    expect(reply.text).toContain('wholesale pricing')
+  })
+
   it('still pauses when a design question also asks for a person', async () => {
     h.retrieveCatalogue.mockResolvedValue(browseRetrieval('What designs do you have? I want to speak to a manager'))
     h.generateReply.mockResolvedValue({ text: '[[HANDOFF]]', handoff: true, usage: null })
@@ -218,8 +299,25 @@ describe('composeGroundedReply — provider failure', () => {
       mode: 'auto_reply',
     })
 
-    expect(reply.handoff).toBe(true)
+    expect(reply.handoff).toBe(false)
     expect(reply.handoffReason).toBe('provider_error')
+    expect(reply.text).toMatch(/size or product/i)
+  })
+
+  it('does not pause a cash-on-delivery question the model tried to hand off', async () => {
+    h.retrieveCatalogue.mockResolvedValue(retrievalFor(['Do you do cash on delivery?']))
+    h.generateReply.mockResolvedValue({ text: '[[HANDOFF]]', handoff: true, usage: null })
+
+    const reply = await composeGroundedReply({
+      db: {} as never,
+      accountId: 'acct',
+      config,
+      messages: [{ role: 'user', content: 'Do you do cash on delivery?' }],
+      mode: 'auto_reply',
+    })
+
+    expect(reply.handoff).toBe(false)
+    expect(reply.text).toMatch(/can't confirm/i)
   })
 
   it('keeps throwing in draft mode so the agent sees the error', async () => {
@@ -283,7 +381,36 @@ describe('composeGroundedReply — quoted colour ask', () => {
     expect(reply.text).toMatch(/do not have/i)
     expect(reply.text).toMatch(/Botanic Bloom/)
     expect(reply.text).toContain('https://shop.example/product/')
-    expect(h.generateReply).toHaveBeenCalledOnce()
+    expect(h.generateReply).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends the model retry when it hands off and then answers', async () => {
+    const retrieval = lavenderRetrieval()
+    h.retrieveCatalogue.mockResolvedValue(retrieval)
+    const answer = `We don't have Botanic Bloom in lavender, sorry. The closest is Garden Mist: ${retrieval.items[0].permalink}`
+    h.generateReply
+      .mockResolvedValueOnce({ text: '[[HANDOFF]]', handoff: true, usage: null })
+      .mockResolvedValueOnce({ text: answer, handoff: false, usage: null })
+
+    const reply = await composeGroundedReply({
+      db: {} as never,
+      accountId: 'acct',
+      config,
+      messages: [
+        {
+          role: 'user',
+          content:
+            '[Customer replied to: "Botanic Bloom 5-Piece Bedsheet Set – Garden Mist"]\nNeed in lavender color?',
+        },
+      ],
+      mode: 'auto_reply',
+    })
+
+    expect(reply.handoff).toBe(false)
+    expect(reply.outcome).toBe('retried')
+    expect(reply.text).toContain("We don't have Botanic Bloom in lavender")
+    expect(reply.usages).toHaveLength(2)
+    expect(h.generateReply.mock.calls[1][0].systemPrompt).toMatch(/Do not hand off this time/)
   })
 
   it('still pauses when the customer asks for a person', async () => {
@@ -306,5 +433,33 @@ describe('composeGroundedReply — quoted colour ask', () => {
 
     expect(reply.handoff).toBe(true)
     expect(reply.text).toBe('')
+  })
+})
+
+describe('composeGroundedReply — pillowcases', () => {
+  it('says pillow covers are not sold separately and does not call the model', async () => {
+    const turns = ['Sorry I need only pillow covers only']
+    const plan = planConversation(turns, { designs: snap.designs })
+    const sel = selectFromCatalogue(snap.items, plan)
+    h.retrieveCatalogue.mockResolvedValue({
+      configured: true,
+      plan,
+      ...sel,
+      excerpts: sel.items.map((item) => item.name),
+      isKnownPermalink: snap.isKnownPermalink,
+    })
+
+    const reply = await composeGroundedReply({
+      db: {} as never,
+      accountId: 'acct',
+      config,
+      messages: [{ role: 'user', content: turns[0] }],
+      mode: 'auto_reply',
+    })
+
+    expect(reply.handoff).toBe(false)
+    expect(reply.text).toMatch(/not sold on their own/i)
+    expect(reply.text).not.toMatch(/https?:\/\//)
+    expect(h.generateReply).not.toHaveBeenCalled()
   })
 })

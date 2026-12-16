@@ -14,7 +14,9 @@ export const PHOTOS_ALREADY_SENT =
  * customer does not depend on the text message above it.
  */
 export function productImageCaption(item: CatalogueItem): string {
-  const detail = [item.size, item.priceLabel].filter(Boolean).join(' — ')
+  const detail = [item.size, item.priceLabel, item.inStock ? null : 'Out of stock']
+    .filter(Boolean)
+    .join(' — ')
   return [item.name, detail, item.permalink].filter(Boolean).join('\n')
 }
 

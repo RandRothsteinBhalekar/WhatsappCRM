@@ -193,14 +193,22 @@ export async function GET(request: Request) {
           .from('whatsapp_config')
           .update({ verify_token: encrypt(verifyToken) })
           .eq('id', matchedConfig.id)
-          .then(({ error }: { error: unknown }) => {
-            if (error) {
+          .then(
+            ({ error }: { error: unknown }) => {
+              if (error) {
+                console.warn(
+                  '[webhook] verify_token GCM upgrade failed:',
+                  (error as { message?: string })?.message ?? error,
+                )
+              }
+            },
+            (err: unknown) => {
               console.warn(
                 '[webhook] verify_token GCM upgrade failed:',
-                (error as { message?: string })?.message ?? error,
+                (err as { message?: string })?.message ?? err,
               )
-            }
-          })
+            },
+          )
       }
       // Return challenge as plain text
       return new Response(challenge, {

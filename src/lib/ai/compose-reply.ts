@@ -8,6 +8,7 @@ import {
 import { buildProductListReply, guardProductReply, productUrls } from '@/lib/woocommerce/reply-guard'
 import { buildSystemPrompt } from './defaults'
 import { AUTO_REPLY_RATE_LIMIT_WAIT_MS, generateReply } from './generate'
+import { asksForTeamOnly, mustHandOff } from './handoff-message'
 import { retrieveKnowledge } from './knowledge'
 import {
   lastBotTurnProductUrls,
@@ -40,7 +41,7 @@ export interface ComposedReply {
   /** Why the bot handed off: the model's sentinel, an empty draft, or a guard reason. */
   handoffReason?: string
   outcome: ComposeOutcome
-  /** One entry per provider call (2 when the guard asked for a retry). */
+  /** One entry per provider call (2 after a retry). */
   usages: (AiUsage | null)[]
   retrieval: ProductRetrieval
 }
@@ -78,6 +79,16 @@ export async function composeGroundedReply(args: {
     ),
   ])
 
+  if (retrieval.plan.unsupportedProduct === 'pillowcase' && retrieval.headline) {
+    return {
+      text: retrieval.headline,
+      handoff: false,
+      outcome: 'fallback',
+      usages: [],
+      retrieval,
+    }
+  }
+
   const systemPrompt = buildSystemPrompt({
     userPrompt: config.systemPrompt,
     mode,
@@ -87,14 +98,31 @@ export async function composeGroundedReply(args: {
   })
   const sharedUrls = shownUrls
   const usages: (AiUsage | null)[] = []
-  const handoff = (reason: string): ComposedReply => ({
-    text: '',
-    handoff: true,
-    handoffReason: reason,
-    outcome: 'handoff',
-    usages,
-    retrieval,
-  })
+  const handoff = (reason: string): ComposedReply => {
+    // The model reaches for the handoff sentinel whenever it is unsure.
+    // Only a human request, a bulk/custom order, or a complaint that already
+    // has an order number should actually pause the thread.
+    if (!mustHandOff(messages)) {
+      const alt = orderReply() ?? catalogueReply()
+      if (alt) return { ...alt, handoffReason: reason }
+      const last = latestUserMessage(messages)
+      const text = isComplaintTurn(last)
+        ? "I'm sorry about this. Please send your order number, and a photo if something arrived damaged, and I'll pass it to the team."
+        : "I don't have that detail here, so I can't confirm it. Tell me the size or product you want and I'll help with that."
+      return { text, handoff: false, outcome: 'fallback', handoffReason: reason, usages, retrieval }
+    }
+    return {
+      text: '',
+      handoff: true,
+      handoffReason: reason,
+      outcome: 'handoff',
+      usages,
+      retrieval,
+    }
+  }
+  // Bulk, trade and custom orders are the team's call. A reply that says
+  // "our team can help" without pausing the bot never reaches the team.
+  if (mode === 'auto_reply' && asksForTeamOnly(messages)) return handoff('team_only')
   // Buying is not a reason to pause the bot. A handoff or an empty draft
   // becomes the checkout message instead.
   const orderReply = (): ComposedReply | null => {
@@ -108,13 +136,17 @@ export async function composeGroundedReply(args: {
     }
   }
   // The model often emits the handoff sentinel on "do you have this in
-  // lavender?" even when the catalogue facts already answer it. Send that
-  // answer instead of pausing the thread. A request for a human still pauses.
+  // lavender?" even when the catalogue facts already answer it. Answer
+  // instead of pausing the thread. A request for a human still pauses, and
+  // so do bulk and custom orders: a product list does not answer those.
+  const intent = retrieval.plan.intent
+  const answerableProductAsk =
+    retrieval.configured &&
+    (intent === 'search' || intent === 'browse' || intent === 'colors' || intent === 'sizes') &&
+    !asksForHuman(messages) &&
+    !asksForTeamOnly(messages)
   const catalogueReply = (): ComposedReply | null => {
-    const intent = retrieval.plan.intent
-    const productAsk =
-      intent === 'search' || intent === 'browse' || intent === 'colors' || intent === 'sizes'
-    if (!retrieval.configured || !productAsk || asksForHuman(messages)) return null
+    if (!answerableProductAsk) return null
     const list = buildProductListReply(retrieval)
     const miss =
       retrieval.match === 'none'
@@ -155,7 +187,35 @@ export async function composeGroundedReply(args: {
   if (!first) return insteadOfHandoff('provider_error')
   usages.push(first.usage)
   if (first.handoff || !first.text.trim()) {
-    return insteadOfHandoff(first.handoff ? 'model' : 'empty')
+    const reason = first.handoff ? 'model' : 'empty'
+    if (!answerableProductAsk) return insteadOfHandoff(reason)
+    // A bare product list drops whatever the catalogue lacks ("any with
+    // stars?"). One more try lets the reply say so before the closest picks.
+    const again = await callModel(`${systemPrompt}\n\n${ANSWER_INSTEAD_OF_HANDOFF}`)
+    if (!again) return insteadOfHandoff(reason)
+    usages.push(again.usage)
+    if (again.handoff || !again.text.trim()) {
+      // The catalogue still answers a product question. Pausing the thread
+      // here leaves the customer with nobody, which is worse than the closest
+      // in-stock rows (facts already say when the exact ask is missing).
+      return insteadOfHandoff(reason)
+    }
+    const checked = guardProductReply({
+      text: again.text,
+      retrieval,
+      previousAssistant,
+      previousAssistants,
+      sharedUrls,
+      allowRetry: false,
+    })
+    if (checked.action !== 'send') return insteadOfHandoff(reason)
+    return {
+      text: checked.text,
+      handoff: false,
+      outcome: checked.fallback ? 'fallback' : 'retried',
+      usages,
+      retrieval,
+    }
   }
 
   const verdict = guardProductReply({
@@ -204,8 +264,17 @@ export async function composeGroundedReply(args: {
   }
 }
 
+const ANSWER_INSTEAD_OF_HANDOFF =
+  'Do not hand off this time. The customer asked about our products and the catalogue facts above are what we stock. If they asked for something the facts do not show (a print, motif, colour, size, material or feature), say plainly that we do not have it, then offer the closest products listed above. If they also asked about gift wrapping, cash on delivery, pickup or a delivery date and the knowledge base does not confirm it, say you cannot confirm that part and do not guess. Never invent products, prices or policies.'
+
+function isComplaintTurn(text: string): boolean {
+  return /\b(?:torn|damaged|defect(?:ive)?|broken|wrong\s+item|faded|refund|return|exchange|nikal gaya|came out)\b/i.test(
+    text,
+  )
+}
+
 const ASKS_HUMAN_RE =
-  /\b(?:human|person|agent|someone|somebody|staff|manager|call\s+me|speak|talk)\b/i
+  /\b(?:human|person|agent|someone|somebody|staff|manager|call\s+me|speak|talk|insaan|kisi\s+se\s+baat|baat\s+karni)\b/i
 
 /** The customer asked for a person. That still pauses the bot. */
 function asksForHuman(messages: ChatMessage[]): boolean {

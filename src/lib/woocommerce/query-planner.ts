@@ -63,7 +63,7 @@ export interface PlannedQuery {
   /** Customer asked to see pictures / designs / how a product looks. */
   wantsPhotos: boolean
   /** Customer asked about Rajai / Razai / Dohar (not stocked as those names online). */
-  unsupportedProduct?: 'rajai' | 'dohar' | null
+  unsupportedProduct?: 'rajai' | 'dohar' | 'pillowcase' | null
 }
 
 export type RelationKind = 'other_design' | 'other_color' | 'other_size' | 'similar' | 'cheaper'
@@ -109,7 +109,7 @@ interface TurnSignals {
   /** Match names from a quoted photo turn (swipe-reply to a photo). */
   quotedMatchNames: string[]
   /** Rajai / Dohar ask. */
-  unsupportedProduct: 'rajai' | 'dohar' | null
+  unsupportedProduct: 'rajai' | 'dohar' | 'pillowcase' | null
   /** Bare price ask (PP / rate) with no product yet. */
   priceAsk: boolean
 }
@@ -142,8 +142,6 @@ const TYPE_PATTERNS: {
     re: /\bbed[\s-]?sheets?\b|\bsheet\s+sets?\b|\b(?:fitted|flat)\s+sheets?\b|\bsheets?\b|\bchadar\b|\bchader\b/gi,
     types: ['sheet_set'],
   },
-  // Quilt-cover sets include pillowcases. Only a pillowcase-only ask is a sheet set.
-  { re: /\bpillow\s*cases?\b/gi, types: ['sheet_set'], skipWhen: 'quilt_cover' as const },
 ]
 
 /** Words a customer uses for each family (catalogue shade words live in colors.ts). */
@@ -190,6 +188,12 @@ function colorFamiliesIn(source: string): string[] {
 
 const PRICE_RE =
   /\b(?:under|below|less\s+than|up\s+to|upto|max(?:imum)?|within|budget(?:\s+of)?|cheaper\s+than)\s*(?:aud\s*)?\$?\s*(\d+(?:\.\d+)?)/gi
+/** Hinglish / trailing "under": "80 ke under", "90 se kam", "100 tak". */
+const PRICE_AFTER_RE =
+  /\b(\d+(?:\.\d+)?)\s*(?:rs\.?|aud|dollars?|bucks?)?\s*(?:ke|ki|ka)?\s*(?:under|below|se\s+kam|tak)\b/gi
+/** Mid-message size change: "king.. wait no queen" keeps only the size after the correction. */
+const SIZE_CORRECTION_RE =
+  /\b(?:wait\s*,?\s*no|no\s+wait|actually|i\s+mean(?:t)?|sorry(?:\s*,?\s*i\s+meant)?|instead(?:\s+of)?)\b/gi
 
 const PIECES_RE =
   /\b(\d+)\s*-?\s*(?:piece|pc|pcs)\b|\b(three|four|five|six|seven|3|4|5|6|7)\s*-?\s*(?:piece|pc|pcs)\b/i
@@ -226,6 +230,9 @@ const SAME_COLOR_RE = /\bsame\s+(?:colou?rs?|shades?|tones?|rang)\b|\b(?:this|th
 /** "different / other products or patterns" — relation that excludes shown designs. */
 const OTHER_DESIGN_RE =
   /\b(?:different|other|another|new|more)\s+(?:patterns?|designs?|prints?|styles?|motifs?|products?|options?)\b/i
+/** Reject a busy print: "too busy", "something plainer", "simpler one". */
+const PLAINER_RE =
+  /\b(?:too\s+busy|less\s+busy|less\s+pattern(?:ed)?|plainer|simpler|(?:plain(?:er)?|simpler)\s+(?:one|print|design|pattern)|something\s+(?:plainer|simpler|plain))\b/i
 const OTHER_COLOR_RE = /\b(?:different|other|another|new)\s+(?:colou?rs?|rang)\b/i
 // "in similar pattern" names a pattern filter, not a similar-product search.
 const SIMILAR_RE =
@@ -236,6 +243,14 @@ const WANTS_PHOTOS_RE =
   /\b(?:pics?|photos?|pictures?|images?|photoes?)\b|\b(?:show|see|send|share|dikhao|dikha|bhejo|bhej)\b[^.!?]{0,40}\b(?:pics?|photos?|pictures?|images?|designs?|patterns?|how\s+it\s+looks?)\b|\b(?:show|see)\s+(?:me\s+)?(?:the\s+)?(?:designs?|patterns?)\b|\bdesigns?\s+images?\b/i
 const RAJAI_RE = /\b(?:jaipuri\s+)?(?:rajai|razai)s?\b/i
 const DOHAR_RE = /\bdohars?\b/i
+/** Pillowcases are not a separate product. "Pillow covers" is the same ask. */
+const PILLOW_ONLY_RE = /\bpillow\s*-?\s*(?:cases?|covers?|slips?)\b|\bpillowcases?\b|\bpillowcovers?\b/i
+/**
+ * "you're showing bedsheets, not quilt covers" and "don't show bedsheets"
+ * name sheets only to reject them.
+ */
+const REJECT_SHEETS_RE =
+  /\bshowing\s+(?:me\s+)?(?:only\s+)?(?:the\s+)?(?:bed[\s-]?sheets?|sheet\s+sets?|sheets?)\b|\b(?:don'?t|do not|stop|without|no|not)\b(?:\s+\w+){0,5}\s+(?:show(?:ing)?\s+)?(?:bed[\s-]?sheets?|sheet\s+sets?|sheets?)\b/i
 /** Hinglish / short price asks. */
 const PRICE_ASK_RE =
   /\b(?:pp|rate|price|cost|daam|kitne?\s+ka|kitne?\s+ki|kitna|price\s+batao|how\s+much)\b/i
@@ -243,24 +258,55 @@ const PRICE_ASK_RE =
 function relationKindOf(source: string, hasSize: boolean): RelationKind | null {
   if (CHEAPER_RE.test(source)) return 'cheaper'
   if (SIMILAR_RE.test(source)) return 'similar'
-  if (OTHER_DESIGN_RE.test(source)) return 'other_design'
+  if (OTHER_DESIGN_RE.test(source) || PLAINER_RE.test(source)) return 'other_design'
   if (OTHER_COLOR_RE.test(source)) return 'other_color'
   if (hasSize) return 'other_size'
   return null
 }
 
+/** Sizes named in `text`, longest patterns first (same order as analyseTurn). */
+function sizesIn(text: string): string[] {
+  const found: string[] = []
+  let rest = text
+  for (const { re, slug } of SIZE_PATTERNS) {
+    const next = stripAll(rest, re)
+    if (next.matched) pushUnique(found, [slug])
+    rest = next.text
+  }
+  return found
+}
+
+/**
+ * When the customer corrects mid-message ("king.. wait no queen"), keep only
+ * the size(s) after the last correction cue. Null when there is no cue or
+ * nothing after it names a size.
+ */
+function sizesAfterCorrection(caption: string): string[] | null {
+  SIZE_CORRECTION_RE.lastIndex = 0
+  let cut = -1
+  for (const match of caption.matchAll(SIZE_CORRECTION_RE)) {
+    if (match.index != null) cut = match.index + match[0].length
+  }
+  if (cut < 0) return null
+  const after = sizesIn(caption.slice(cut))
+  return after.length > 0 ? after : null
+}
+
 const COLOR_WORD_RE = /\bcolou?rs?\b|\bshades?\b|\brang\b/i
 const SIZE_WORD_RE = /\bsizes?\b|\bsze\b/i
 const FACET_QUESTION_RE =
-  /\b(?:what|which|other|different|available|more|any|all|list|options?|have|got|come|comes|hai)\b/i
+  /\b(?:what|which|other|different|available|more|any|all|list|options?|have|got|come|comes|hai|only|just|one|else|another|how\s+many|kitne|kaun|kon|aur)\b/i
 
 const GREETING_RE = /^\s*(?:hi+|hello|hey+|hiya|good\s+(?:morning|afternoon|evening|day)|namaste|nameste|yo|g'?day)\b/i
 const THANKS_RE =
   /\b(?:thanks?|thank\s*you|thx|ty|cheers|appreciate|great|perfect|awesome|ok(?:ay)?|cool|bye|goodbye|noted)\b/i
 const POLICY_RE =
-  /\b(?:return|returns|refund|exchange|shipping|ship|deliver(?:y|ies)?|track(?:ing)?|order|payment|pay|afterpay|warranty|policy|address|hours|open|location|contact|email|phone)\b/i
+  /\b(?:return|returns|refund|exchange|shipping|ship|deliver(?:y|ies)?|track(?:ing)?|order|payment|pay|afterpay|warranty|policy|address|hours|open|location|contact|email|phone|cod|cash\s+on\s+delivery|gift[\s-]?wrap\w*|(?:gift|birthday)\s+(?:note|card|message)|invoice)\b/i
 const COMPLAINT_RE =
   /\b(?:torn|damaged|defect(?:ive)?|broken|wrong\s+item|faded|thread\s+coming|complaint|arrived\s+torn)\b/i
+/** Opinions about the shop are feedback to answer, not a request to browse "your products". */
+const NEGATIVE_FEEDBACK_RE =
+  /\b(?:rubbish|over[\s-]?priced|terrible|horrible|awful|worst|scam|useless|garbage|trash|pathetic|rip[\s-]?off|waste\s+of\s+money|(?:poor|bad|cheap)\s+quality|disappoint(?:ed|ing)|bekar|bakwas|ghatiya)\b/i
 const HUMAN_RE =
   /\b(?:human|person|agent|someone|somebody|staff|manager|call\s+me|speak|talk)\b/i
 /** "where is my order" / "track my order" — support, not a new purchase. */
@@ -356,12 +402,16 @@ function analyseTurn(raw: string, opts: PlanOptions): TurnSignals {
   }
 
   let maxPrice: number | null = null
-  PRICE_RE.lastIndex = 0
-  for (const match of captionOnly.matchAll(PRICE_RE)) {
-    const n = Number(match[1])
-    if (Number.isFinite(n)) maxPrice = maxPrice == null ? n : Math.min(maxPrice, n)
+  const takePrice = (re: RegExp) => {
+    re.lastIndex = 0
+    for (const match of captionOnly.matchAll(re)) {
+      const n = Number(match[1])
+      if (Number.isFinite(n)) maxPrice = maxPrice == null ? n : Math.min(maxPrice, n)
+    }
+    text = stripAll(text, re).text
   }
-  text = stripAll(text, PRICE_RE).text
+  takePrice(PRICE_RE)
+  takePrice(PRICE_AFTER_RE)
 
   // "5-piece" inside the vision line is a guess, same as a guessed bed size.
   // A count the customer typed in the caption still counts.
@@ -380,13 +430,25 @@ function analyseTurn(raw: string, opts: PlanOptions): TurnSignals {
     sizeSource = inCaption.text
     text = stripAll(text, re).text
   }
+  // "king.. wait no queen" matched both sizes; keep only what they settled on.
+  const correctedSizes = sizesAfterCorrection(captionOnly)
+  if (correctedSizes) {
+    sizeSlugs.length = 0
+    pushUnique(sizeSlugs, correctedSizes)
+  }
 
   const types: WantedType[] = []
   let comforterExplicit = false
   // Guessed `Type:` from a fabric close-up is unreliable (the same photo can
   // read as "fitted sheet" or "quilt cover set"). Only caption + printed Title
   // can set a hard type filter, same as size and piece count above.
-  const typeSource = hasStructuredPhoto ? captionAndTitle : text
+  // "don't show bedsheets" / "you're showing bedsheets not quilt covers" must not
+  // become a bedsheet search. The sheet words are what they are rejecting.
+  const rejectSheets = REJECT_SHEETS_RE.test(captionOnly)
+  const stripSheets = (value: string) => value.replace(/\b(?:bed[\s-]?sheets?|sheet\s+sets?|sheets?)\b/gi, ' ')
+  const typeSourceBase = hasStructuredPhoto ? captionAndTitle : text
+  const typeSource = rejectSheets ? stripSheets(typeSourceBase) : typeSourceBase
+  if (rejectSheets) text = stripSheets(text)
   let typeRest = typeSource
   for (const { re, types: mapped, comforter, skipWhen } of TYPE_PATTERNS) {
     const next = stripAll(typeRest, re)
@@ -437,15 +499,22 @@ function analyseTurn(raw: string, opts: PlanOptions): TurnSignals {
   const asksBrowse = mixed || BROWSE_RE.test(captionOnly)
   const relationKind = relationKindOf(captionOnly, sizeSlugs.length > 0)
   const wantsPhotos = WANTS_PHOTOS_RE.test(captionOnly)
-  const unsupportedProduct: 'rajai' | 'dohar' | null = RAJAI_RE.test(captionOnly)
-    ? 'rajai'
-    : DOHAR_RE.test(captionOnly)
-      ? 'dohar'
-      : null
+  const pillowOnly =
+    PILLOW_ONLY_RE.test(captionOnly) &&
+    !types.includes('quilt_cover') &&
+    !types.includes('sheet_set') &&
+    !comforterExplicit
+  const unsupportedProduct: 'rajai' | 'dohar' | 'pillowcase' | null = pillowOnly
+    ? 'pillowcase'
+    : RAJAI_RE.test(captionOnly)
+      ? 'rajai'
+      : DOHAR_RE.test(captionOnly)
+        ? 'dohar'
+        : null
 
   // A bare "PP" / "rate" / "kitne ka" with no product filters is a follow-up.
   const priceAsk = PRICE_ASK_RE.test(captionOnly)
-  const isComplaint = COMPLAINT_RE.test(captionOnly)
+  const isComplaint = COMPLAINT_RE.test(captionOnly) || NEGATIVE_FEEDBACK_RE.test(captionOnly)
 
   return {
     quoteText: quoted,
@@ -467,10 +536,10 @@ function analyseTurn(raw: string, opts: PlanOptions): TurnSignals {
     asksBrowse: isComplaint ? false : asksBrowse,
     asksOrder: ORDER_RE.test(captionOnly) && !ORDER_STATUS_RE.test(captionOnly),
     followUp: !isComplaint && (FOLLOW_UP_RE.test(captionOnly) || priceAsk || wantsPhotos),
+    // "ok whats the price of these" is a price follow-up, not a thank-you.
     nonProduct:
       !isPhoto &&
-      (GREETING_RE.test(captionOnly) ||
-        THANKS_RE.test(captionOnly) ||
+      (((GREETING_RE.test(captionOnly) || THANKS_RE.test(captionOnly)) && !priceAsk) ||
         POLICY_RE.test(captionOnly) ||
         HUMAN_RE.test(captionOnly) ||
         isComplaint),
@@ -690,8 +759,19 @@ export function planConversation(turns: string[], opts: PlanOptions = {}): Plann
 
   if (last.asksOrder) state.intent = 'order'
   else if (last.asksColors) state.intent = 'colors'
-  else if (last.asksSizes) state.intent = 'sizes'
-  else if (last.priceAsk && !hasFilters(state) && !last.asksBrowse) {
+  else if (last.asksSizes) {
+    state.intent = 'sizes'
+    // An earlier size is what they are moving away from. Keeping it would
+    // make the photo size guard drop every other size the reply shows.
+    state.sizeSlugs = []
+    // "Different size?" swiped on a product asks about that product's sizes.
+    // An older quote only counts when no design was named since.
+    const quoteOnTurn = last.quoteText != null || last.quotedMatchNames.length > 0
+    if (anchorRef != null && (quoteOnTurn || state.designs.length === 0)) {
+      state.anchorRef = anchorRef
+      if (quoteOnTurn) state.designs = []
+    }
+  } else if (last.priceAsk && !hasFilters(state) && !last.asksBrowse) {
     // Bare "PP" / "rate" with no product in context — ask what they mean.
     state.intent = 'none'
   } else if (!hasFilters(state) && !last.unsupportedProduct) {

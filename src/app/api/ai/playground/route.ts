@@ -4,7 +4,7 @@ import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit
 import { loadAiConfig } from '@/lib/ai/config'
 import { composeGroundedReply } from '@/lib/ai/compose-reply'
 import { finalizeOutbound } from '@/lib/ai/finalize-reply'
-import { productUrlsInMessages } from '@/lib/ai/query'
+import { asksToBeNotified, productUrlsInMessages } from '@/lib/ai/query'
 import { AiError, type ChatMessage } from '@/lib/ai/types'
 import { getT } from '@/lib/i18n/translate'
 
@@ -85,6 +85,7 @@ export async function POST(request: Request) {
       text: composed.text,
       retrieval: composed.retrieval,
       shownUrls: productUrlsInMessages(messages),
+      waitlistConsent: asksToBeNotified(messages),
     })
     return NextResponse.json({
       reply: finalized.text,

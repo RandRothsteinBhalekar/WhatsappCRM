@@ -42,6 +42,22 @@ describe('selectFromCatalogue — search', () => {
     expect(res.headline).toMatch(/closest/)
   })
 
+  it('says a sold-out design is out of stock and offers in-stock options in the same size', () => {
+    const res = select(['Herbarium Bloom in queen'])
+    expect(res.soldOutNote).toMatch(/Herbarium Bloom .* is out of stock right now/)
+    expect(res.match).toBe('partial')
+    expect(res.headline).toMatch(/out of stock right now\. Here is what we have in stock instead:/)
+    const [first, ...rest] = res.items
+    expect(first.inStock).toBe(true)
+    expect(first.sizeSlug).toBe('queen')
+    expect(rest.some((i) => i.design === 'Herbarium Bloom' && !i.inStock)).toBe(true)
+    expect(res.facts.join(' ')).toMatch(/Out of stock: all 1 matching .* is sold out/)
+  })
+
+  it('does not add a sold-out note when something matching is in stock', () => {
+    expect(select(['queen sheet sets']).soldOutNote).toBeUndefined()
+  })
+
   it('finds a named design in the requested size', () => {
     const res = select(['Do you have Heritage Motif in king?'])
     expect(res.match).toBe('exact')
@@ -62,7 +78,9 @@ describe('selectFromCatalogue — search', () => {
   it('keeps comforters for an explicit comforter ask in a bed size', () => {
     const res = select(['queen comforter'])
     expect(res.items.map((i) => i.type)).toEqual(['comforter'])
-    expect(res.facts.join(' ')).toMatch(/Standard size/)
+    expect(res.facts.join(' ')).toMatch(/Standard size only/)
+    expect(res.facts.join(' ')).toMatch(/Do not say a Queen comforter is out of stock/)
+    expect(res.facts.join(' ')).not.toMatch(/Queen comforters/)
   })
 })
 
@@ -79,6 +97,32 @@ describe('selectFromCatalogue — facets and browse', () => {
   it('lists sizes', () => {
     const res = select(['What sizes do you have?'])
     expect(res.facts.join(' ')).toMatch(/Double \(\d+\), Queen \(\d+\), King \(\d+\), Super King \(\d+\)/)
+  })
+
+  it('answers "Different size?" on a quoted product with that design\'s sizes', () => {
+    const quote = '[Customer replied to: "Heritage Motif 7-Piece Set – Sage Green (Super King, green)"]'
+    const res = select(['Show me green sheets', `${quote}\nDifferent size?`])
+    expect(res.items.length).toBeGreaterThan(0)
+    expect(res.items.every((i) => i.design === 'Heritage Motif')).toBe(true)
+    expect(res.facts.join(' ')).toMatch(/Sizes available for Heritage Motif .*: King \(2\), Super King \(1\)/)
+  })
+
+  it('says a quoted design comes in one size when asked "Only one size?"', () => {
+    const quote = '[Customer replied to: "Gridline Luxe 7-Piece Set – Black & White (Super King, black)"]'
+    const res = select([`${quote}\nDifferent size?`, 'Only one size?'])
+    expect(res.items.map((i) => i.design)).toEqual(['Gridline Luxe'])
+    expect(res.facts.join(' ')).toMatch(/Sizes available for Gridline Luxe .*: Super King \(1\)\./)
+  })
+
+  it('uses the single product linked in the last reply for "what sizes does it come in?"', () => {
+    const prism = snap.items.find((i) => i.colorName === 'Ocean Blue')!
+    const res = selectFromCatalogue(
+      snap.items,
+      planConversation(['blue quilt cover', 'what sizes does it come in?'], { designs: snap.designs }),
+      { anchorUrls: [prism.permalink] },
+    )
+    expect(res.items.every((i) => i.design === 'Prism Luxe')).toBe(true)
+    expect(res.facts.join(' ')).toMatch(/Sizes available for Prism Luxe .*: Queen \(2\)/)
   })
 
   it('browses across product types', () => {
@@ -194,5 +238,69 @@ describe('selectFromCatalogue — product photo', () => {
     expect(res.items.length).toBeGreaterThan(0)
     expect(res.items.every((item) => item.sizeSlug === 'double')).toBe(true)
     expect(res.items.some((item) => item.permalink.includes('autumn-petals'))).toBe(false)
+  })
+})
+
+describe('selectFromCatalogue — several designs in one ask', () => {
+  it('keeps each design to the size and type it comes in', () => {
+    const turns = ['I want Heritage Motif king and Coastal Geo comforter — total?']
+    const plan = planConversation(turns, { designs: snap.designs })
+    expect(plan.designs).toEqual(expect.arrayContaining(['Heritage Motif', 'Coastal Geo']))
+    const res = selectFromCatalogue(snap.items, plan)
+    const names = res.items.map((i) => i.name)
+    expect(names.some((n) => n.startsWith('Heritage Motif') && n.includes('Set'))).toBe(true)
+    expect(res.items.filter((i) => i.design === 'Heritage Motif').every((i) => i.sizeSlug === 'king')).toBe(true)
+    expect(names).toContain('Coastal Geo Comforter – Oceanic Blue')
+    const facts = res.facts.join('\n')
+    expect(facts).toMatch(/asked about 2 products/)
+    expect(facts).toMatch(/Heritage Motif: Heritage Motif 7-Piece Set – \w+ \w+ \(\$155/)
+    expect(facts).toMatch(/Coastal Geo: Coastal Geo Comforter – Oceanic Blue \(\$129/)
+    expect(res.match).toBe('exact')
+  })
+
+  it('says when a named design is not in the asked size', () => {
+    const plan = planConversation(['Heritage Motif and Coastal Geo in queen'], { designs: snap.designs })
+    const res = selectFromCatalogue(snap.items, plan)
+    expect(res.match).toBe('partial')
+    expect(res.facts.join('\n')).toMatch(/Heritage Motif is not available in Queen\. It comes in: .*King/)
+  })
+})
+describe('selectFromCatalogue — quilt covers and pillowcases', () => {
+  it('does not offer bedsheet sets when the customer asked for quilt covers', () => {
+    const res = select(['Show design for quilt covera'])
+    expect(res.items.length).toBeGreaterThan(0)
+    expect(res.items.every((item) => item.type === 'quilt_cover')).toBe(true)
+    expect(res.items.some((item) => /bedsheet|7-piece/i.test(item.name))).toBe(false)
+    expect(res.facts.join('\n')).toMatch(/quilt cover sets only/)
+  })
+
+  it('says pillow covers are not sold on their own and lists nothing', () => {
+    for (const say of [
+      'I need only pillow cases only',
+      "I said only pillowcases don't show bedsheets again",
+      'Sorry I need only pillow covers only',
+    ]) {
+      const res = select(['Show design for quilt covera', say])
+      expect(res.items, say).toEqual([])
+      expect(res.headline, say).toMatch(/not sold on their own/)
+    }
+  })
+})
+
+describe('selectFromCatalogue — plainer / other design', () => {
+  it('excludes the quoted design when the customer wants something plainer', () => {
+    const anchor = snap.items.find((i) => i.design === 'Prism Luxe' && i.colorName === 'Blush Rose')
+    expect(anchor).toBeTruthy()
+    const quote = `[Customer replied to: "${anchor!.name}"]\nnah too busy, something plainer`
+    const turns = ['pink queen quilt cover', quote]
+    const plan = planConversation(turns, { designs: snap.designs })
+    expect(plan.relation?.kind).toBe('other_design')
+    const res = selectFromCatalogue(snap.items, plan, {
+      anchorUrls: [anchor!.permalink],
+      shownUrls: [anchor!.permalink],
+    })
+    expect(res.items.length).toBeGreaterThan(0)
+    expect(res.items.every((i) => i.design !== 'Prism Luxe')).toBe(true)
+    expect(res.facts.join('\n')).toMatch(/different pattern/i)
   })
 })

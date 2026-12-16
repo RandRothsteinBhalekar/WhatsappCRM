@@ -14,6 +14,24 @@ export function latestUserMessage(messages: ChatMessage[]): string {
   return messages.length > 0 ? messages[messages.length - 1].content : ''
 }
 
+const QUOTE_PREFIX_RE = /^\[Customer replied to: "[^"\n]*"\]\s*/i
+const NOTIFY_ASK_RE =
+  /\b(?:notify|wait\s*-?\s*list|restock\w*|back\s+in\s+stock|bata\s*(?:dena|do)|batana)\b|\b(?:let\s+me\s+know|tell\s+me|inform\s+me|message\s+me|text\s+me|alert\s+me)\b[^.?!\n]{0,40}\b(?:back|available|in\s+stock)\b|\bwhen\s+(?:it(?:['’]s|\s+is)|they(?:['’]re|\s+are))\s+(?:back|available|in\s+stock)\b/i
+const NOTIFY_OFFER_RE =
+  /\b(?:let\s+you\s+know|notify\s+you|message\s+you)\b[^.?!\n]*\b(?:back|restock\w*|available|in\s+stock)\b/i
+const YES_RE = /^\s*(?:yes|yeah|yep|yup|ya|sure|ok(?:ay)?|please|pls|haan?|ji|y)\b/i
+
+/**
+ * The customer asked to hear when a sold-out product is back, or said yes
+ * after the bot offered. Only then may the bot sign them up for the waitlist.
+ */
+export function asksToBeNotified(messages: ChatMessage[]): boolean {
+  const last = latestUserMessage(messages).replace(QUOTE_PREFIX_RE, '')
+  if (NOTIFY_ASK_RE.test(last)) return true
+  const offer = previousAssistantMessage(messages)
+  return offer != null && NOTIFY_OFFER_RE.test(offer) && YES_RE.test(last)
+}
+
 const RECENT_CUSTOMER_TURNS = 6
 const MAX_TURN_CHARS = 300
 /** Photo turns carry a vision sentence after the caption. Keep that sentence. */

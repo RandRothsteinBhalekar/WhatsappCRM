@@ -83,12 +83,20 @@ export function touchLastUsed(id: string): void {
     .from('api_keys')
     .update({ last_used_at: new Date().toISOString() })
     .eq('id', id)
-    .then(({ error }) => {
-      if (error) {
+    .then(
+      ({ error }) => {
+        if (error) {
+          console.warn(
+            '[api-keys/store] last_used_at bump failed:',
+            error.message
+          );
+        }
+      },
+      (err: unknown) => {
         console.warn(
           '[api-keys/store] last_used_at bump failed:',
-          error.message
+          err instanceof Error ? err.message : err
         );
       }
-    });
+    );
 }

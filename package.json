@@ -30,6 +30,12 @@
   "packageManager": "npm@10.9.9",
   "scripts": {
     "dev": "next dev",
+    "local:db": "docker compose --env-file .env.local up -d --wait db",
+    "local": "npm run local:db && npm run db:migrate && next dev",
+    "local:down": "docker compose --env-file .env.local stop db",
+    "server:deploy": "docker compose up -d --build",
+    "server:logs": "docker compose logs -f --tail=100 app",
+    "server:migrate": "npm run db:migrate",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",

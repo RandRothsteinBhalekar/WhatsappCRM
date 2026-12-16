@@ -37,6 +37,8 @@ export interface CatalogueSelection {
    * (tier 0). Finalize sends only these as photos when set.
    */
   photoMatchIds?: number[]
+  /** Set when every matching product is sold out; the reply must say so. */
+  soldOutNote?: string
 }
 
 export interface SelectOptions {
@@ -106,7 +108,10 @@ export function describeScope(
 ): string {
   const use = { size: true, type: true, color: true, price: true, design: true, ...parts }
   const bits: string[] = []
-  if (use.size && plan.sizeSlugs.length > 0) bits.push(joinOr(plan.sizeSlugs.map(sizeLabel)))
+  // Comforters are one Standard size. A "king comforter" ask must not be
+  // described as a King product that is out of stock.
+  if (use.size && plan.comforterExplicit) bits.push('Standard')
+  else if (use.size && plan.sizeSlugs.length > 0) bits.push(joinOr(plan.sizeSlugs.map(sizeLabel)))
   if (use.design && plan.designs.length > 0) bits.push(joinOr(plan.designs))
   bits.push(
     use.type && plan.types.length > 0
@@ -305,9 +310,19 @@ function normalizeMatchName(name: string): string {
     .trim()
 }
 
-function matchesRequestedTypes(item: CatalogueItem, types: PlannedQuery['types']): boolean {
-  if (types.length === 0) return true
-  return types.includes(item.type as never) || (types.includes('quilt_cover') && Boolean(item.includesQuiltCover))
+/**
+ * A typed "quilt cover" ask means a quilt cover set. A 7-piece bedsheet set
+ * that happens to include a quilt cover is a different product. Photo matches
+ * and an explicit 5-piece-or-larger ask may still use those sets.
+ */
+function allowsQuiltInsideSheetSet(plan: Pick<PlannedQuery, 'photo' | 'pieces'>): boolean {
+  return plan.photo != null || (plan.pieces != null && plan.pieces >= 5)
+}
+
+function matchesRequestedTypes(item: CatalogueItem, plan: Pick<PlannedQuery, 'types' | 'photo' | 'pieces'>): boolean {
+  if (plan.types.length === 0) return true
+  if (plan.types.includes(item.type as never)) return true
+  return allowsQuiltInsideSheetSet(plan) && plan.types.includes('quilt_cover') && Boolean(item.includesQuiltCover)
 }
 
 function selectPhotoTiers(
@@ -441,7 +456,7 @@ function selectPhotoTiers(
     )
     if (plan.types.length > 0) {
       for (const item of t0.slice(0, 3)) {
-        if (matchesRequestedTypes(item, plan.types)) continue
+        if (matchesRequestedTypes(item, plan)) continue
         const detail = item.included ? `includes ${item.included}` : TYPE_SINGULAR[item.type]
         facts.push(`The photo matches ${item.name} (${detail}).`)
       }
@@ -863,7 +878,15 @@ function selectRelation(
   }
 }
 
+const PILLOW_ONLY_REPLY =
+  'Pillowcases and pillow covers are not sold on their own. They come inside our quilt cover sets and bedsheet sets. Tell me the size if you would like to see one of those sets.'
+
 function unsupportedFacts(plan: PlannedQuery): string[] {
+  if (plan.unsupportedProduct === 'pillowcase') {
+    return [
+      'Pillowcases and pillow covers are not sold separately. Say that plainly first. Do not list bedsheet sets, quilt cover sets, or any other product in this reply. Offer to show a set only if they ask for one.',
+    ]
+  }
   if (plan.unsupportedProduct === 'rajai') {
     return [
       'Jaipuri Rajai / Razai is not listed as a separate product on the live online catalogue. Tell the customer honestly and offer the closest alternatives we do stock (quilt cover sets, bedsheet sets, comforters). Do not invent a Rajai link or price.',
@@ -890,6 +913,14 @@ export function selectFromCatalogue(
   plan: PlannedQuery,
   opts: SelectOptions = {},
 ): CatalogueSelection {
+  if (plan.unsupportedProduct === 'pillowcase') {
+    return {
+      items: [],
+      facts: unsupportedFacts(plan),
+      match: 'none',
+      headline: PILLOW_ONLY_REPLY,
+    }
+  }
   if (items.length === 0) {
     return { items: [], facts: [], match: 'none', headline: '' }
   }
@@ -965,9 +996,7 @@ export function selectFromCatalogue(
   const typeStep: FilterStep = {
     active: plan.types.length > 0,
     hard: true,
-    test: (i) =>
-      plan.types.includes(i.type as never) ||
-      (plan.types.includes('quilt_cover') && Boolean(i.includesQuiltCover)),
+    test: (i) => matchesRequestedTypes(i, plan),
     miss: (pool) =>
       `We do not stock ${describeScope(plan, { color: false, price: false, design: false })}. Available instead: ${typesLine(pool)}.`,
   }
@@ -1013,7 +1042,12 @@ export function selectFromCatalogue(
   if (plan.types.includes('comforter') && plan.sizeSlugs.length > 0 && !plan.comforterExplicit) {
     facts.push('Comforters come in one Standard size, so they are not listed under a bed size.')
   } else if (plan.comforterExplicit) {
-    facts.push('Comforters come in one Standard size.')
+    const bedSizes = plan.sizeSlugs.filter((slug) => slug !== 'standard')
+    facts.push(
+      bedSizes.length > 0
+        ? `The customer asked for ${joinOr(bedSizes.map(sizeLabel))}. Comforters come in one Standard size only. Say that first. Do not say a ${joinOr(bedSizes.map(sizeLabel))} comforter is out of stock or unavailable. Every comforter link is Standard.`
+        : 'Comforters come in one Standard size.',
+    )
   }
 
   if (plan.intent === 'colors') {
@@ -1033,6 +1067,26 @@ export function selectFromCatalogue(
   }
 
   if (plan.intent === 'sizes') {
+    const anchor =
+      plan.anchorRef != null || plan.designs.length === 0
+        ? resolveAnchor(items, plan.anchorRef ?? null, opts.anchorUrls ?? [])
+        : null
+    if (anchor) {
+      const anchorDesign = normalizeName(anchor.design)
+      const pool = items.filter(
+        (i) => normalizeName(i.design) === anchorDesign && i.type === anchor.type,
+      )
+      return {
+        items: diversify(inStockFirst(pool), MAX_EXCERPTS, (i) => i.sizeSlug ?? i.design),
+        facts: [
+          ...facts,
+          `The customer means ${anchor.name}.`,
+          `Sizes available for ${anchor.design} ${TYPE_LABEL[anchor.type]}: ${sizesLine(pool)}.`,
+        ],
+        match: 'exact',
+        headline: `Here is ${anchor.design} in the sizes we stock:`,
+      }
+    }
     const res = runFilters(items, [typeStep, designStep, colorStep])
     const scope = describeScope(plan, { size: false, price: false })
     const line = `Sizes available for ${scope}: ${sizesLine(res.pool)}.`
@@ -1064,6 +1118,10 @@ export function selectFromCatalogue(
     )
   }
 
+  if (plan.intent === 'search' && plan.designs.length > 1) {
+    return selectEachDesign(items, plan, [...facts, ...unsupportedFacts(plan), ...photoWantFact(plan)])
+  }
+
   const res = runFilters(items, [sizeStep, typeStep, designStep, piecesStep, colorStep, priceStep])
   let pool = inStockFirst(res.pool)
   if (plan.maxPrice != null) {
@@ -1080,8 +1138,21 @@ export function selectFromCatalogue(
   if (plan.intent === 'order') {
     return orderSelection(items, pool, res.match, facts, opts)
   }
+  if (!photoText && pool.length > 0 && !pool.some((i) => i.inStock)) {
+    return soldOutSelection(items, pool, plan, scope, [...facts, ...res.facts])
+  }
   if (res.match === 'exact') {
     facts.push(`Matching products: ${res.pool.length} ${scope}.`)
+  }
+  if (
+    plan.types.length === 1 &&
+    plan.types[0] === 'quilt_cover' &&
+    !allowsQuiltInsideSheetSet(plan) &&
+    pool.some((item) => item.type === 'quilt_cover')
+  ) {
+    facts.push(
+      'These rows are quilt cover sets only. Do not send a bedsheet set. A 7-piece bedsheet set also includes a quilt cover, but mention that only if the customer asks for a full set.',
+    )
   }
   return {
     items: photoText ? pool.slice(0, MAX_EXCERPTS) : diversify(pool, MAX_EXCERPTS),
@@ -1091,6 +1162,121 @@ export function selectFromCatalogue(
       res.match === 'none'
         ? `We don't have an exact match for ${scope}, but here are the closest options:`
         : `Here are some ${scope} from our store:`,
+  }
+}
+
+/**
+ * Everything that matches is sold out. Say so, keep the sold-out rows for
+ * the restock waitlist, and offer in-stock products in the same bed size
+ * (a queen set does not fit a king bed); other sizes of the design are a
+ * fact only.
+ */
+function soldOutSelection(
+  items: CatalogueItem[],
+  soldOut: CatalogueItem[],
+  plan: PlannedQuery,
+  scope: string,
+  facts: string[],
+): CatalogueSelection {
+  const types = new Set(soldOut.map((i) => i.type))
+  const sizes = new Set(soldOut.map((i) => i.sizeSlug))
+  const designs = new Set(soldOut.map((i) => normalizeName(i.design)))
+  const families = new Set(soldOut.flatMap((i) => i.colorFamilies))
+  const closeness = (i: CatalogueItem) =>
+    Number(plan.pieces != null && i.pieces === plan.pieces) +
+    Number(i.colorFamilies.some((f) => families.has(f)))
+  const sameSize = items
+    .filter((i) => i.inStock && types.has(i.type) && sizes.has(i.sizeSlug) && !designs.has(normalizeName(i.design)))
+    .sort((a, b) => closeness(b) - closeness(a))
+  const alternatives = diversifyUnique(sameSize, 3, (i) => normalizeName(i.design))
+  const otherSizes = items.filter(
+    (i) => i.inStock && types.has(i.type) && designs.has(normalizeName(i.design)) && !sizes.has(i.sizeSlug),
+  )
+  const verb = soldOut.length === 1 ? 'is' : 'are'
+  const note = `Sorry, ${soldOut.length === 1 ? soldOut[0].name : `the ${scope}`} ${verb} out of stock right now.`
+  const out = [
+    ...facts,
+    `Out of stock: all ${soldOut.length} matching ${scope} ${verb} sold out. Say that plainly first and do not present them as available. Offer to message the customer when they are back in stock.`,
+  ]
+  if (otherSizes.length > 0) {
+    out.push(`The same design is in stock in other sizes: ${sizesLine(otherSizes)}. Mention this only as information; it will not fit a different bed size.`)
+  }
+  out.push(
+    alternatives.length > 0
+      ? `In stock in the same size instead: ${alternatives.map((i) => `${i.name} (${i.priceLabel})`).join('; ')}.`
+      : 'Nothing similar is in stock in the same size right now.',
+  )
+  return {
+    items: [...alternatives, ...soldOut.slice(0, Math.max(1, MAX_EXCERPTS - alternatives.length))],
+    facts: out,
+    match: 'partial',
+    headline: alternatives.length > 0 ? `${note} Here is what we have in stock instead:` : note,
+    soldOutNote: note,
+  }
+}
+
+/**
+ * Several designs in one ask ("Heritage Motif king and Olive Grove
+ * comforter"). The size and type belong to different products, so each
+ * design keeps only the filters it can meet instead of one product's
+ * filters hiding the other.
+ */
+function selectEachDesign(
+  items: CatalogueItem[],
+  plan: PlannedQuery,
+  facts: string[],
+): CatalogueSelection {
+  const perDesign: CatalogueItem[][] = []
+  const lines: string[] = []
+  let exact = true
+  for (const design of plan.designs) {
+    const own = items.filter((i) => i.design === design)
+    if (own.length === 0) continue
+    let pool = own
+    const typed = pool.filter((i) => matchesRequestedTypes(i, plan))
+    if (typed.length > 0) pool = typed
+    if (plan.sizeSlugs.length > 0) {
+      const sized = pool.filter(
+        (i) => i.type === 'comforter' || (!!i.sizeSlug && plan.sizeSlugs.includes(i.sizeSlug)),
+      )
+      if (sized.length > 0) {
+        pool = sized
+      } else {
+        exact = false
+        lines.push(
+          `${design} is not available in ${joinOr(plan.sizeSlugs.map(sizeLabel))}. It comes in: ${sizesLine(pool)}.`,
+        )
+      }
+    }
+    if (plan.colors.length > 0) {
+      const colored = pool.filter((i) => i.colorFamilies.some((f) => plan.colors.includes(f)))
+      if (colored.length > 0) pool = colored
+    }
+    const ranked = inStockFirst(pool)
+    perDesign.push(ranked)
+    const stocked = ranked.filter((i) => i.inStock)
+    lines.push(
+      stocked.length > 0
+        ? `${design}: ${stocked.slice(0, 2).map((i) => `${i.name} (${i.priceLabel})`).join('; ')}.`
+        : `${design}: out of stock right now (${ranked[0].name}). Say so plainly.`,
+    )
+  }
+  if (perDesign.length === 0) {
+    return { items: [], facts, match: 'none', headline: '' }
+  }
+  const picked: CatalogueItem[] = []
+  for (let i = 0; picked.length < MAX_EXCERPTS && perDesign.some((l) => i < l.length); i++) {
+    for (const list of perDesign) if (list[i] && picked.length < MAX_EXCERPTS) picked.push(list[i])
+  }
+  return {
+    items: picked,
+    facts: [
+      ...facts,
+      `The customer asked about ${perDesign.length} products. Answer each one with its name, size, price and link:`,
+      ...lines,
+    ],
+    match: exact ? 'exact' : 'partial',
+    headline: 'Here are the products you asked about:',
   }
 }
 

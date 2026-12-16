@@ -26,9 +26,9 @@ const MAX_RATE_LIMIT_WAIT_MS = 15_000
 /** Auto-reply runs inside webhook `after()` (90s) and can wait out longer TPM windows. */
 export const AUTO_REPLY_RATE_LIMIT_WAIT_MS = 40_000
 
-/** "Please try again in 10.26s" / "in 850ms" → milliseconds, or null. */
+/** "Please try again in 10.26s" / Gemini's "Please retry in 33.4s" / "in 850ms" → milliseconds, or null. */
 export function rateLimitWaitMs(message: string): number | null {
-  const match = message.match(/try again in\s+(\d+(?:\.\d+)?)\s*(ms|s)\b/i)
+  const match = message.match(/(?:try again|retry) in\s+(\d+(?:\.\d+)?)\s*(ms|s)\b/i)
   if (!match) return null
   const n = Number(match[1])
   return match[2].toLowerCase() === 'ms' ? n : n * 1000

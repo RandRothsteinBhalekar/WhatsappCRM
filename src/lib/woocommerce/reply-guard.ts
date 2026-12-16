@@ -7,7 +7,9 @@
  *  - a reply identical to the previous assistant message is not re-sent;
  *  - a reply cut off after a few words gets one retry, then a handoff;
  *  - product asks still get clickable links when the model forgot them;
- *  - an order reply that forgot its checkout link gets that link appended.
+ *  - an order reply that forgot its checkout link gets that link appended;
+ *  - when everything asked for is sold out, the reply must say so (one
+ *    retry, then the sold-out note is put first).
  * It only ever judges *capability* refusals — "we don't have that colour
  * in stock" is an honest answer and passes through.
  */
@@ -25,13 +27,13 @@ export type GuardedReply =
   | { action: 'handoff'; reason: 'empty' | 'refusal' | 'duplicate' | 'truncated' | 'placeholder' }
   | {
       action: 'retry'
-      reason: 'refusal' | 'duplicate' | 'truncated' | 'placeholder'
+      reason: 'refusal' | 'duplicate' | 'truncated' | 'placeholder' | 'sold_out'
       instruction: string
     }
 
 export type GuardRetrieval = Pick<
   ProductRetrieval,
-  'configured' | 'plan' | 'items' | 'excerpts' | 'match' | 'headline' | 'isKnownPermalink'
+  'configured' | 'plan' | 'items' | 'excerpts' | 'match' | 'headline' | 'isKnownPermalink' | 'soldOutNote'
 >
 
 export const RETRY_INSTRUCTIONS = {
@@ -43,7 +45,13 @@ export const RETRY_INSTRUCTIONS = {
     'Correction: your previous draft stopped mid-sentence. Write the complete reply.',
   placeholder:
     'Correction: your previous draft contained a bracketed placeholder like [PRODUCT LINK] or [QUEEN 6-PIECE LINK]. Never invent placeholders. Rewrite using only exact permalink URLs from the Live product catalogue rows, or omit the link.',
+  sold_out:
+    'Correction: every product the customer asked for is out of stock (see Catalogue facts), but your previous draft did not say so. Start by saying it is out of stock, offer to let them know when it is back, then offer the in-stock alternatives from the facts.',
 } as const
+
+/** The reply tells the customer the item cannot be bought right now. */
+const SAYS_SOLD_OUT_RE =
+  /\bout\s+of\s+stock\b|\bsold\s+out\b|\bnot\s+(?:currently\s+|yet\s+)?(?:in\s+stock|available)\b|\bunavailable\b|\bno\s+longer\s+available\b|\bback\s+in\s+stock\b|\brestock/i
 
 /** Bracketed KB sample placeholders the model sometimes copies verbatim. */
 const PLACEHOLDER_RE =
@@ -218,6 +226,14 @@ export function guardProductReply(args: {
     return { action: 'send', text: stripped.text }
   }
 
+  let finalText = stripped.text
+  if (retrieval.soldOutNote && !SAYS_SOLD_OUT_RE.test(finalText)) {
+    if (allowRetry) {
+      return { action: 'retry', reason: 'sold_out', instruction: RETRY_INSTRUCTIONS.sold_out }
+    }
+    finalText = `${retrieval.soldOutNote}\n\n${finalText}`
+  }
+
   const linkable =
     (retrieval.plan.intent === 'search' || retrieval.plan.intent === 'browse') &&
     retrieval.items.length > 0 &&
@@ -228,7 +244,6 @@ export function guardProductReply(args: {
 
   // An exact catalogue hit should not open with a false "we don't have that"
   // sentence, whether or not the model remembered to include links.
-  let finalText = stripped.text
   if (retrieval.match === 'exact' && retrieval.items.length > 0 && FALSE_MISS_RE.test(finalText)) {
     const cleaned = finalText
       .replace(/^[^\n.!?]*(?:don['’]?t|do not)\s+have[^\n.!?]*[.!?]?\s*[\p{Extended_Pictographic}\uFE0F]*\s*/iu, '')

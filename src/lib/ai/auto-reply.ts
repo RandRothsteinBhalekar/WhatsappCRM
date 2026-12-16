@@ -18,7 +18,7 @@ import {
 import { sendTypingIndicator } from '@/lib/whatsapp/meta-api'
 import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
 import { enrollStockWaitlist } from '@/lib/woocommerce/waitlist'
-import { previousAssistantMessage, productUrlsInMessages } from './query'
+import { asksToBeNotified, previousAssistantMessage, productUrlsInMessages } from './query'
 
 interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -183,6 +183,7 @@ export async function dispatchInboundToAiReply(
         shownUrls: productUrlsInMessages(messages),
         sentPhotoUrls,
         previousBotText: previousAssistantMessage(messages),
+        waitlistConsent: asksToBeNotified(messages),
       })
       for (const productId of finalized.waitlistIds) {
         const item = composed.retrieval.items.find((i) => i.id === productId)

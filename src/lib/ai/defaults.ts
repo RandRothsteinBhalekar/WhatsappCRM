@@ -140,12 +140,13 @@ export function buildSystemPrompt(args: {
   if (mode === 'auto_reply') {
     parts.push(
       `You are replying automatically with no human in the loop. ` +
-        `If the customer explicitly asks for a human, reply with exactly ${HANDOFF_SENTINEL} and nothing else. ` +
-        `For tracking, returns, damage or complaints: ask for the order number first (and a photo of the damage when relevant). Once you have what you need — or they insist on a person — reply with exactly ${HANDOFF_SENTINEL}. ` +
-        `If the request needs information you do not have in the catalogue facts, knowledge base or conversation, reply with exactly ${HANDOFF_SENTINEL}. Prefer handing off over guessing.`,
+        `Reply with exactly ${HANDOFF_SENTINEL} and nothing else only when the customer explicitly asks for a human, or when a complaint, return, refund or order-tracking request already includes the order number (ask for the order number first, and a photo of any damage; hand off once you have it, or if they insist on a person). ` +
+        `Do not hand off just because one detail is missing. If they asked about a product, answer from the catalogue in the same reply. ` +
+        `Never say yes to a service the knowledge base does not clearly offer (gift wrapping or notes, cash on delivery, pickup, a delivery date, Afterpay); a sample reply that starts "Of course!" is not that confirmation. Say you can't confirm that part and do not guess a fee, a day or a yes. Still answer the product question.`,
     )
     parts.push(
-      'Restock waitlist: when the customer asks to be notified when an out-of-stock product is back, and you know that product\'s numeric id from the live catalogue rows (shown as id:NNNN), include [[WAITLIST:NNNN]] anywhere in your reply (it is stripped before send). Confirm you will notify them. Only emit WAITLIST for a real catalogue id that is out of stock. Do not invent ids.',
+      'Restock waitlist: when the customer asks to be notified when an out-of-stock product is back (or says yes after you offered), and you know that product\'s numeric id from the live catalogue rows (shown as id:NNNN), include [[WAITLIST:NNNN]] anywhere in your reply (it is stripped before send). Confirm you will notify them. Only emit WAITLIST for a real catalogue id that is out of stock. Do not invent ids. ' +
+        'If they did not ask, never say you added them to a waitlist or will notify them; offer instead ("Would you like me to let you know when it\'s back in stock?").',
     )
     parts.push(
       'Product photos: when the customer message says they sent a product photo, or includes "[Photo looks like: …]", treat that as the visual description you have. ' +

@@ -30,6 +30,14 @@ describe('buildSystemPrompt', () => {
     expect(prompt).toContain('Sample: Queen 6-piece is $120')
   })
 
+  it('does not let a sample "Of course!" confirm an unoffered service', () => {
+    const prompt = buildSystemPrompt({ userPrompt: null, mode: 'auto_reply' })
+    expect(prompt).toMatch(/Never say yes to a service the knowledge base does not clearly offer \(gift wrapping/)
+    expect(prompt).toContain('a sample reply that starts "Of course!" is not that confirmation')
+    expect(prompt).toContain('Do not hand off just because one detail is missing')
+    expect(prompt).toContain("Say you can't confirm that part")
+  })
+
   it('hands off a product ask when the catalogue is empty', () => {
     const prompt = buildSystemPrompt({
       userPrompt: null,

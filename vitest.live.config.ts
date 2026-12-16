@@ -4,7 +4,8 @@ import { defineConfig } from "vitest/config";
 
 /**
  * Live suite: real database, real AI provider, real WooCommerce store.
- * Reads secrets from .env.local at run time; nothing is committed.
+ * Reads secrets from .env.local and .env.development.local at run time;
+ * nothing is committed.
  *   npm run test:live            (AI_LIVE_RUNS=1 for a cheaper single pass)
  */
 function readDotEnv(path: string): Record<string, string> {
@@ -35,6 +36,8 @@ export default defineConfig({
     ],
     env: {
       ...readDotEnv(".env.local"),
+      // Local-mode overrides (localhost DB, GEMINI_API_KEYS) win, as in `next dev`.
+      ...readDotEnv(".env.development.local"),
       WOO_LIVE_TEST: "1",
     },
     fileParallelism: false,

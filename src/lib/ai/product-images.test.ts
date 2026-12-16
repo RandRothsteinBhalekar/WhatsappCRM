@@ -17,6 +17,15 @@ describe('productImageCaption', () => {
     expect(detail).toBe(`${comforter.size} — ${comforter.priceLabel}`)
     expect(link).toBe(comforter.permalink)
   })
+
+  it('marks a sold-out product in the caption', () => {
+    const soldOut = toCatalogueItem(
+      fixtureProduct(14, 'Herbarium Bloom 4-Piece Set – Nightshade Violet', 'queen', 89, false),
+    )
+    expect(productImageCaption(soldOut).split('\n')[1]).toBe(
+      `${soldOut.size} — ${soldOut.priceLabel} — Out of stock`,
+    )
+  })
 })
 
 describe('stripImagedProducts', () => {

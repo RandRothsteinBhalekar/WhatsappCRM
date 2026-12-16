@@ -252,6 +252,41 @@ describe('generateReply — Gemini', () => {
     expect(res.handoff).toBe(true)
     expect(res.text).toBe('')
   })
+
+  it('waits out Gemini\'s "Please retry in Ns" rate limit once, then succeeds', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 429,
+              message:
+                'You exceeded your current quota, please check your plan and billing details. Please retry in 3.469310917s.',
+              status: 'RESOURCE_EXHAUSTED',
+            },
+          }),
+          { status: 429 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        okResponse({ candidates: [{ content: { parts: [{ text: 'After wait' }] } }] }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const pending = generateReply({
+        config: config({ provider: 'gemini' }),
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'Hi' }],
+      })
+      await vi.advanceTimersByTimeAsync(5_000)
+      await expect(pending).resolves.toMatchObject({ text: 'After wait' })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('generateReply — retries provider server errors', () => {

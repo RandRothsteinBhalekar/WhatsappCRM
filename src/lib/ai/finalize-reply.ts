@@ -40,7 +40,29 @@ const MD_HEADING_RE = /^#{1,6}\s+/gm
 /** Trailing "here" / "below" / ":" left after a stripped product link. */
 const DANGLING_LEADIN_RE =
   /\b(?:here|below|there)\s*[:.]?\s*$/i
+/** A whole reply that only points at photos: "Here", "Here they are:". */
+const BARE_LEADIN_RE = /^(?:here|there|below)\b[^.!?\n]{0,20}[:.!]?$/i
 const EMPTY_PARENS_RE = /\(\s*\)/g
+/** "I've added you to the waitlist" / "we'll notify you when it's back". */
+const WAITLIST_CLAIM_SOURCE =
+  String.raw`(?:,\s*|\s+)?(?:\b(?:but|and|so)\s+)?\b(?:i|we)(?:['’]ve|\s+have)\s+(?:added|put|signed)\s+you\b[^.!?\n]*` +
+  String.raw`|(?:,\s*|\s+)?(?:\b(?:and|so)\s+)?\b(?:i|we)(?:['’]ll|\s+will)\s+(?:notify|let\s+you\s+know|message\s+you|inform\s+you)\b[^.!?\n]*?\b(?:back|restock\w*|available|in\s+stock)\b[^.!?\n]*`
+const WAITLIST_CLAIM_RE = new RegExp(WAITLIST_CLAIM_SOURCE, 'i')
+const WAITLIST_OFFER_RE = /\b(?:let\s+you\s+know|notify\s+you)\b/i
+export const WAITLIST_OFFER = "Would you like me to let you know when it's back in stock?"
+
+/** Replace an unasked-for waitlist signup claim with an offer. */
+function withoutWaitlistClaim(text: string): string {
+  if (!WAITLIST_CLAIM_RE.test(text)) return text
+  let out = text
+    .replace(new RegExp(WAITLIST_CLAIM_SOURCE, 'gi'), '')
+    .replace(/[^\S\n]+([!.,?])/g, '$1')
+    .replace(/^[\s!.,]+/, '')
+    .trim()
+  if (!/\p{L}/u.test(out)) out = ''
+  if (WAITLIST_OFFER_RE.test(out)) return out
+  return [out, WAITLIST_OFFER].filter(Boolean).join('\n')
+}
 const PRODUCT_LINE_RE =
   /(?:https?:\/\/\S+|\$\s?\d|\b(?:queen|king|double|single|super[\s-]?king)\b.*\$)/i
 
@@ -218,6 +240,12 @@ export interface FinalizeArgs {
   wantsPhotos?: boolean
   /** Previous bot text — used to vary a repeated intro. */
   previousBotText?: string | null
+  /**
+   * Whether the customer asked to hear when a sold-out item is back. false
+   * drops WAITLIST markers and turns "I've added you" into an offer;
+   * undefined leaves the reply as the model wrote it.
+   */
+  waitlistConsent?: boolean
 }
 
 /**
@@ -229,7 +257,17 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
   const imagesParsed = parseMarkers(waitlist.text, IMAGE_SENTINEL_RE)
 
   let text = imagesParsed.text
-  if (!text && waitlist.ids.length > 0) {
+  let waitlistIds = waitlist.ids
+  if (args.waitlistConsent === false) {
+    waitlistIds = []
+    text = withoutWaitlistClaim(text)
+  } else if (args.waitlistConsent && waitlistIds.length === 0 && WAITLIST_CLAIM_RE.test(text)) {
+    // The model promised to notify but forgot the marker; keep the promise
+    // when there is exactly one sold-out product it can mean.
+    const soldOut = args.retrieval.items.filter((i) => !i.inStock)
+    if (soldOut.length === 1) waitlistIds = [soldOut[0].id]
+  }
+  if (!text && waitlistIds.length > 0) {
     text = "Thanks! We'll notify you when that item is back in stock. 😊"
   }
 
@@ -268,6 +306,7 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
   imagedItems = dedupeItems(imagedItems)
 
   // Never re-send a photo already delivered in this chat.
+  const resentPicks = imagedItems.filter((i) => sentPhotos.has(normalizePermalink(i.permalink)))
   imagedItems = imagedItems.filter(
     (i) => !sentPhotos.has(normalizePermalink(i.permalink)),
   )
@@ -344,7 +383,7 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
     return {
       text: PHOTOS_ALREADY_SENT,
       images: [],
-      waitlistIds: waitlist.ids,
+      waitlistIds,
     }
   }
 
@@ -396,7 +435,21 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
       photoMatch: isPhotoMatchTurn,
     })
   }
-  if (!text && waitlist.ids.length > 0) {
+  // Every photo the model picked was already sent, so none go out. An intro
+  // written for those photos ("Here", "In King:") would arrive alone; list
+  // the products as text instead.
+  if (imagedItems.length === 0 && resentPicks.length > 0) {
+    const lines = dedupeItems(resentPicks)
+      .slice(0, MAX_IMAGE_PRODUCTS)
+      .map((i) => `• ${productImageCaption(i).split('\n').join(' — ')}`)
+      .join('\n')
+    if (isThinPhotoIntro(text) || BARE_LEADIN_RE.test(text)) {
+      text = `Here they are again:\n${lines}`
+    } else if (/:\s*$/.test(text)) {
+      text = `${text}\n${lines}`
+    }
+  }
+  if (!text && waitlistIds.length > 0) {
     text = "Thanks! We'll notify you when that item is back in stock. 😊"
   }
 
@@ -412,6 +465,6 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
   return {
     text,
     images,
-    waitlistIds: waitlist.ids,
+    waitlistIds,
   }
 }

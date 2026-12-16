@@ -1,10 +1,39 @@
 import { describe, it, expect } from 'vitest'
 import {
+  asksToBeNotified,
   lastBotTurnProductUrls,
   latestUserMessage,
   previousAssistantMessage,
   recentCustomerTurns,
 } from './query'
+
+describe('asksToBeNotified', () => {
+  const user = (content: string) => ({ role: 'user' as const, content })
+  const bot = (content: string) => ({ role: 'assistant' as const, content })
+
+  it('is true when the customer asks to hear about a restock', () => {
+    expect(asksToBeNotified([user('please notify me when it is back')])).toBe(true)
+    expect(asksToBeNotified([user('let me know when it is back in stock')])).toBe(true)
+    expect(asksToBeNotified([user('can you put me on the waitlist?')])).toBe(true)
+    expect(asksToBeNotified([user('jab available ho bata dena')])).toBe(true)
+  })
+
+  it('is true for a yes after the bot offered to let them know', () => {
+    expect(
+      asksToBeNotified([
+        user('I want the Midnight Garden comforter'),
+        bot("It's out of stock. Would you like me to let you know when it's back in stock?"),
+        user('Yes please'),
+      ]),
+    ).toBe(true)
+  })
+
+  it('is false when the customer only asks for the product', () => {
+    expect(asksToBeNotified([user('I want the Midnight Garden comforter')])).toBe(false)
+    expect(asksToBeNotified([user('let me know the price')])).toBe(false)
+    expect(asksToBeNotified([bot('Here is the King size:'), user('yes')])).toBe(false)
+  })
+})
 
 describe('lastBotTurnProductUrls', () => {
   it('returns the product links the bot sent since the previous customer turn', () => {

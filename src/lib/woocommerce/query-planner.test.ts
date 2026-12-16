@@ -84,6 +84,12 @@ describe('planConversation — intents', () => {
     expect(plan.designs).toEqual(['Heritage Motif'])
   })
 
+  it('reads "only one size?" and "only one colour?" as facet questions', () => {
+    expect(planConversation(['Only one size?']).intent).toBe('sizes')
+    expect(planConversation(['how many sizes?']).intent).toBe('sizes')
+    expect(planConversation(['only one colour?']).intent).toBe('colors')
+  })
+
   it('lists sizes', () => {
     expect(planConversation(['What sizes do you have?']).intent).toBe('sizes')
   })
@@ -106,6 +112,57 @@ describe('planConversation — intents', () => {
       types: ['comforter'],
       comforterExplicit: true,
     })
+  })
+
+  it('treats COD, gift wrapping and shop feedback as non-product', () => {
+    expect(planConversation(['COD available hai kya?']).intent).toBe('none')
+    expect(planConversation(['Do you do cash on delivery?']).intent).toBe('none')
+    expect(planConversation(['Can you gift wrap it and add a birthday note?']).intent).toBe('none')
+    expect(planConversation(['your products are rubbish and overpriced']).intent).toBe('none')
+    expect(planConversation(['Pink queen sheets', 'very disappointed with the quality']).intent).toBe('none')
+  })
+
+  it('still reads product asks that sound like feedback words as product asks', () => {
+    expect(planConversation(['something not too expensive in green double']).intent).toBe('search')
+    expect(planConversation(['show me your products']).intent).toBe('browse')
+  })
+
+  it('reads "ok whats the price of these" as a follow-up on the last products', () => {
+    const plan = planConversation(['single bed sheets', 'something blue', 'ok whats the price of these'])
+    expect(plan.intent).toBe('search')
+    expect(plan.sizeSlugs).toEqual(['single'])
+    expect(plan.colors).toEqual(['blue'])
+    expect(planConversation(['single bed sheets', 'ok thanks']).intent).toBe('none')
+    expect(planConversation(['single bed sheets', 'thanks, how much is shipping?']).intent).toBe('none')
+  })
+
+  it('drops the earlier size when the customer corrects mid-message', () => {
+    const plan = planConversation(['king.. wait no queen, grey quilt cover, pics'])
+    expect(plan.sizeSlugs).toEqual(['queen'])
+    expect(plan.colors).toEqual(['grey'])
+    expect(plan.types).toContain('quilt_cover')
+    expect(plan.wantsPhotos).toBe(true)
+    expect(planConversation(['queen actually king sheet set']).sizeSlugs).toEqual(['king'])
+    expect(planConversation(['king and queen sheet sets']).sizeSlugs).toEqual(['king', 'queen'])
+  })
+
+  it('reads "something plainer" / "too busy" as a different-design ask', () => {
+    const quote =
+      '[Customer replied to: "Wildflower Whisper 4-Piece Set – Blush Meadow"]\nnah too busy, something plainer'
+    const plan = planConversation(['show me pink queen sheet sets', quote])
+    expect(plan.relation?.kind).toBe('other_design')
+    expect(plan.intent).toBe('search')
+    expect(plan.sizeSlugs).toEqual(['queen'])
+  })
+
+  it('reads Hinglish "80 ke under" as a budget ceiling', () => {
+    const plan = planConversation(['queen bedsheet chahiye', 'grey wala hai kya', '80 ke under dikhao'])
+    expect(plan.intent).toBe('search')
+    expect(plan.maxPrice).toBe(80)
+    expect(plan.sizeSlugs).toEqual(['queen'])
+    expect(plan.colors).toEqual(['grey'])
+    expect(planConversation(['queen floral under 90']).maxPrice).toBe(90)
+    expect(planConversation(['show sets 100 se kam']).maxPrice).toBe(100)
   })
 
   it('leaves order-status questions as none', () => {
@@ -333,6 +390,39 @@ describe('planConversation — relations to an anchor product', () => {
     expect(plan.designs).toEqual([])
   })
 
+  it('reads "Different size?" on a quote as a sizes question about the quoted product', () => {
+    const plan = planConversation([`${BLUSH}\nDifferent size?`], { designs: ['Pebble Sketch'] })
+    expect(plan.intent).toBe('sizes')
+    expect(plan.relation).toBeNull()
+    expect(plan.anchorRef).toBe(BLUSH_QUOTE)
+    expect(plan.designs).toEqual([])
+  })
+
+  it('drops the earlier size on a sizes question so other sizes can be shown', () => {
+    const plan = planConversation(['Pebble Sketch in double', `${BLUSH}\nwhat other sizes for this?`], {
+      designs: ['Pebble Sketch'],
+    })
+    expect(plan.intent).toBe('sizes')
+    expect(plan.sizeSlugs).toEqual([])
+    expect(plan.anchorRef).toBe(BLUSH_QUOTE)
+  })
+
+  it('keeps the quoted product for a later "Only one size?"', () => {
+    const plan = planConversation([`${BLUSH}\nDifferent size?`, 'Only one size?'])
+    expect(plan.intent).toBe('sizes')
+    expect(plan.anchorRef).toBe(BLUSH_QUOTE)
+  })
+
+  it('lets a design named after an older quote win over that quote', () => {
+    const plan = planConversation(
+      [`${BLUSH}\nprice?`, 'Show me Heritage Motif', 'what other sizes?'],
+      { designs: ['Heritage Motif', 'Pebble Sketch'] },
+    )
+    expect(plan.intent).toBe('sizes')
+    expect(plan.designs).toEqual(['Heritage Motif'])
+    expect(plan.anchorRef).toBeNull()
+  })
+
   it('does not make "in king" a relation without a product to point at', () => {
     const plan = planConversation(['Do you have comforters in king?'])
     expect(plan.relation).toBeNull()
@@ -425,6 +515,33 @@ describe('planConversation — human follow-ups', () => {
   it('flags Rajai and Dohar as unsupported online products', () => {
     expect(planConversation(['Rajai price?']).unsupportedProduct).toBe('rajai')
     expect(planConversation(['Show dohar']).unsupportedProduct).toBe('dohar')
+  })
+
+  it('reads a quilt-cover typo as quilt covers, not bedsheets', () => {
+    expect(planConversation(['Show design for quilt covera']).types).toEqual(['quilt_cover'])
+  })
+
+  it('treats "you are showing bedsheets not quilt covers" as a quilt-cover ask', () => {
+    const plan = planConversation([
+      'Show design for quilt covera',
+      'But your showing bedsheets only not quilt cover?',
+    ])
+    expect(plan.types).toEqual(['quilt_cover'])
+    expect(plan.unsupportedProduct).toBeNull()
+  })
+
+  it('treats pillow cases and pillow covers as not sold separately', () => {
+    for (const say of [
+      'I need only pillow cases only',
+      "I said only pillowcases don't show bedsheets again",
+      'Sorry I need only pillow covers only',
+    ]) {
+      const plan = planConversation(['Show design for quilt covera', say])
+      expect(plan.unsupportedProduct, say).toBe('pillowcase')
+      expect(plan.types, say).not.toContain('sheet_set')
+    }
+    expect(planConversation(['quilt cover set with two matching pillowcases']).unsupportedProduct).toBeNull()
+    expect(planConversation(['quilt cover set with two matching pillowcases']).types).toEqual(['quilt_cover'])
   })
 })
 

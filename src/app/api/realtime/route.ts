@@ -31,9 +31,14 @@ export async function GET() {
   let closed = false;
   let listenSql: ReturnType<typeof postgres> | null = null;
   let unlist: (() => void) | null = null;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
 
   const cleanup = () => {
     closed = true;
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
     try {
       unlist?.();
     } catch {
@@ -54,7 +59,7 @@ export async function GET() {
         controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
       };
 
-      const heartbeat = setInterval(() => {
+      heartbeat = setInterval(() => {
         if (closed) return;
         controller.enqueue(encoder.encode(`: ping\n\n`));
       }, 15000);
@@ -85,7 +90,10 @@ export async function GET() {
           }
         });
         unlist = () => {
-          void listening.unlisten();
+          // The connection is ended right after cleanup, which rejects the
+          // in-flight UNLISTEN with CONNECTION_DESTROYED. Swallow it so it
+          // does not surface as an unhandledRejection.
+          void Promise.resolve(listening.unlisten()).catch(() => undefined);
         };
       } catch (err) {
         console.error("[realtime] listen failed:", err);
@@ -93,7 +101,6 @@ export async function GET() {
       }
 
       const cancel = () => {
-        clearInterval(heartbeat);
         cleanup();
         try {
           controller.close();

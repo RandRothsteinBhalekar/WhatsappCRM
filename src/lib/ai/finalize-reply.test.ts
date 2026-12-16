@@ -230,4 +230,80 @@ describe('finalizeOutbound', () => {
     })
     expect(out.images.length).toBeGreaterThan(0)
   })
+
+  it('lists already-sent photo picks as text instead of a bare "Here"', () => {
+    const out = finalizeOutbound({
+      text: `Here [[IMAGE:${heritage.id}]] [[IMAGE:${heritageQueen.id}]]`,
+      retrieval: retrieval([heritage, heritageQueen], { turns: ['Only one size?'] }),
+      sentPhotoUrls: [heritage.permalink, heritageQueen.permalink],
+    })
+    expect(out.images).toHaveLength(0)
+    expect(out.text.split('\n')[0]).toBe('Here they are again:')
+    expect(out.text).toContain(`• ${heritage.name} — King — ${heritage.priceLabel} — ${heritage.permalink}`)
+    expect(out.text).toContain(heritageQueen.permalink)
+  })
+
+  it('appends the already-sent picks under an intro that ends with a colon', () => {
+    const out = finalizeOutbound({
+      text: `We have it in King and Queen: [[IMAGE:${heritage.id}]]`,
+      retrieval: retrieval([heritage], { turns: ['other sizes?'] }),
+      sentPhotoUrls: [heritage.permalink],
+    })
+    expect(out.text.startsWith('We have it in King and Queen:\n• ')).toBe(true)
+  })
+
+  it('keeps a full answer when its photo picks were already sent', () => {
+    const out = finalizeOutbound({
+      text: `We have Heritage Motif in King and Queen. [[IMAGE:${heritage.id}]]`,
+      retrieval: retrieval([heritage], { turns: ['Only one size?'] }),
+      sentPhotoUrls: [heritage.permalink],
+    })
+    expect(out.text).toBe('We have Heritage Motif in King and Queen.')
+  })
+})
+
+describe('finalizeOutbound — restock waitlist', () => {
+  const soldOut = toCatalogueItem(
+    fixtureProduct(14, 'Herbarium Bloom 4-Piece Set – Nightshade Violet', 'queen', 89, false),
+  )
+
+  it('turns an unasked-for signup claim into an offer and drops the marker', () => {
+    const out = finalizeOutbound({
+      text: `That one is out of stock, but I've added you to the waitlist and we'll notify you as soon as it's back! 😊 [[WAITLIST:${soldOut.id}]]`,
+      retrieval: retrieval([soldOut]),
+      waitlistConsent: false,
+    })
+    expect(out.waitlistIds).toEqual([])
+    expect(out.text).toBe(
+      "That one is out of stock! 😊\nWould you like me to let you know when it's back in stock?",
+    )
+  })
+
+  it('replaces a reply that was only the claim with the offer', () => {
+    const out = finalizeOutbound({
+      text: "We've added you to the waitlist and will notify you as soon as it is back in stock! 😊",
+      retrieval: retrieval([soldOut]),
+      waitlistConsent: false,
+    })
+    expect(out.text).toBe("Would you like me to let you know when it's back in stock?")
+  })
+
+  it('keeps the claim and the marker when the customer asked', () => {
+    const out = finalizeOutbound({
+      text: `I'll let you know as soon as it's back in stock! [[WAITLIST:${soldOut.id}]]`,
+      retrieval: retrieval([soldOut]),
+      waitlistConsent: true,
+    })
+    expect(out.waitlistIds).toEqual([soldOut.id])
+    expect(out.text).toBe("I'll let you know as soon as it's back in stock!")
+  })
+
+  it('enrolls the one sold-out product when the model promised but forgot the marker', () => {
+    const out = finalizeOutbound({
+      text: "We'll notify you when it's back in stock.",
+      retrieval: retrieval([heritage, soldOut]),
+      waitlistConsent: true,
+    })
+    expect(out.waitlistIds).toEqual([soldOut.id])
+  })
 })
