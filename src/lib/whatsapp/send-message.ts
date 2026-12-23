@@ -24,6 +24,7 @@ import type { SupabaseClient } from '@/lib/db/supabase-types';
 import {
   sendTextMessage,
   sendTemplateMessage,
+  sendCtaUrlMessage,
   sendInteractiveButtons,
   sendInteractiveList,
   type MediaKind,
@@ -382,6 +383,20 @@ export async function sendMessageToConversation(
           headerText: p.header || undefined,
           footerText: p.footer || undefined,
           buttons: p.buttons,
+          contextMessageId,
+        });
+        return result.messageId;
+      }
+      if (p.kind === 'cta_url') {
+        const result = await sendCtaUrlMessage({
+          phoneNumberId: config.phone_number_id,
+          accessToken,
+          to: phone,
+          bodyText: p.body,
+          displayText: p.display_text,
+          url: p.url,
+          headerText: p.header || undefined,
+          footerText: p.footer || undefined,
           contextMessageId,
         });
         return result.messageId;

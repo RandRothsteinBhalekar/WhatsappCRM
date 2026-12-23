@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { AiConfig } from './types'
+import { __resetRateLimitForTests } from '@/lib/rate-limit'
 
 // Shared, hoisted mock state so the module mocks can close over it.
 const h = vi.hoisted(() => ({
@@ -10,9 +11,11 @@ const h = vi.hoisted(() => ({
   generateReply: vi.fn(),
   engineSendText: vi.fn(),
   engineSendMedia: vi.fn(),
+  engineSendCtaUrl: vi.fn(),
   loadAccountMetaCredentials: vi.fn(),
   sendTypingIndicator: vi.fn(),
   enrollStockWaitlist: vi.fn(),
+  enrollPurchaseFollowup: vi.fn(),
   state: {
     conv: null as Record<string, unknown> | null,
     autoResponders: [] as { id: string }[],
@@ -40,6 +43,7 @@ vi.mock('./generate', () => ({
 vi.mock('@/lib/flows/meta-send', () => ({
   engineSendText: h.engineSendText,
   engineSendMedia: h.engineSendMedia,
+  engineSendCtaUrl: h.engineSendCtaUrl,
   loadAccountMetaCredentials: h.loadAccountMetaCredentials,
 }))
 vi.mock('@/lib/whatsapp/meta-api', () => ({
@@ -47,6 +51,9 @@ vi.mock('@/lib/whatsapp/meta-api', () => ({
 }))
 vi.mock('@/lib/woocommerce/waitlist', () => ({
   enrollStockWaitlist: h.enrollStockWaitlist,
+}))
+vi.mock('@/lib/woocommerce/purchase-followup', () => ({
+  enrollPurchaseFollowup: h.enrollPurchaseFollowup,
 }))
 vi.mock('./admin-client', () => ({
   supabaseAdmin: () => ({
@@ -71,6 +78,32 @@ vi.mock('./admin-client', () => ({
             Promise.resolve({ data: h.state.latestInbound, error: null }),
         }
         return chain
+      }
+      if (table === 'contacts') {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: () =>
+                Promise.resolve({
+                  data: { marketing_opt_out_at: null },
+                  error: null,
+                }),
+            }),
+          }),
+        }
+      }
+      if (table === 'woocommerce_configs') {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: () =>
+                Promise.resolve({
+                  data: { is_active: true, followup_enabled: true },
+                  error: null,
+                }),
+            }),
+          }),
+        }
       }
       // conversations
       return {
@@ -144,6 +177,7 @@ function aiConfig(overrides: Partial<AiConfig> = {}): AiConfig {
 }
 
 beforeEach(() => {
+  __resetRateLimitForTests()
   h.state.conv = {
     assigned_agent_id: null,
     ai_autoreply_disabled: false,
@@ -161,6 +195,8 @@ beforeEach(() => {
   h.generateReply.mockResolvedValue({ text: 'Hello!', handoff: false })
   h.engineSendText.mockResolvedValue({ whatsapp_message_id: 'm1' })
   h.engineSendMedia.mockResolvedValue({ whatsapp_message_id: 'm-media' })
+  h.engineSendCtaUrl.mockResolvedValue({ whatsapp_message_id: 'm-cta' })
+  h.enrollPurchaseFollowup.mockResolvedValue({ enrolled: true, rowId: 'f1' })
   h.loadAccountMetaCredentials.mockResolvedValue({
     phoneNumberId: 'pn-1',
     accessToken: 'tok',
@@ -629,5 +665,76 @@ describe('dispatchInboundToAiReply — handoff', () => {
       ai_autoreply_disabled: true,
       assigned_agent_id: 'agent-7',
     })
+  })
+})
+
+describe('dispatchInboundToAiReply — buy button and follow-up', () => {
+  it('sends a Buy now button after a one-product order reply', async () => {
+    const comforter = snap.items.find((item) => item.type === 'comforter')!
+    const cat = retrieval([
+      'What is comforters?',
+      'Ok I like the olive Grover comforter',
+      'Ok looks good need to place order',
+    ])
+    h.retrieveCatalogue.mockResolvedValue({
+      ...cat,
+      plan: { ...cat.plan, intent: 'order' },
+      items: [comforter],
+    })
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'Ok looks good need to place order' },
+    ])
+    h.generateReply.mockResolvedValue({
+      text: `You can checkout here: https://shop.example/checkout/?add-to-cart=${comforter.id}`,
+      handoff: false,
+    })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendCtaUrl).toHaveBeenCalledWith(
+      expect.objectContaining({
+        displayText: 'Buy now',
+        url: `https://shop.example/checkout/?add-to-cart=${comforter.id}`,
+      }),
+    )
+    expect(h.enrollPurchaseFollowup).toHaveBeenCalled()
+  })
+
+  it('does not send a Buy button when several products still fit', async () => {
+    const cat = retrieval(['I want to place an order'])
+    h.retrieveCatalogue.mockResolvedValue({
+      ...cat,
+      plan: { ...cat.plan, intent: 'order' },
+      items: snap.items.filter((item) => item.inStock).slice(0, 3),
+    })
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'I want to place an order' },
+    ])
+    h.generateReply.mockResolvedValue({
+      text: 'Which one should I add to checkout?',
+      handoff: false,
+    })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendCtaUrl).not.toHaveBeenCalled()
+  })
+
+  it('queues a next-day follow-up when a product link was shown', async () => {
+    const cat = retrieval(['Olive Grove comforter price?'])
+    const item = cat.items.find((row) => row.inStock) ?? snap.items[9]
+    h.retrieveCatalogue.mockResolvedValue({ ...cat, items: [item] })
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'Olive Grove comforter price?' },
+    ])
+    h.generateReply.mockResolvedValue({
+      text: `${item.name} is $129. ${item.permalink}`,
+      handoff: false,
+    })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.enrollPurchaseFollowup).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-1',
+        target: expect.objectContaining({
+          checkoutUrl: `https://shop.example/checkout/?add-to-cart=${item.id}`,
+        }),
+      }),
+    )
   })
 })

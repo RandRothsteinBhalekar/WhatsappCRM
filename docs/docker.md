@@ -69,6 +69,9 @@ local image model runs on `onnxruntime-node`, which has no musl build.
   `/api/automations/cron` and `/api/flows/cron` with `x-cron-secret`.
 - Restock waitlist notify: also hit `/api/woocommerce/restock-cron`
   with the same `x-cron-secret` (every 15–30 minutes).
+- Next-day purchase follow-up: hit `/api/woocommerce/followup-cron`
+  with the same `x-cron-secret` (every 15–30 minutes). Add `?dryRun=1`
+  to count due rows without sending.
 - Chat retention: hit `/api/inbox/chats/retention-cron` with the same
   `x-cron-secret` once a day. It clears chats idle longer than each
   account's retention days (default 90). Contacts are kept. Add

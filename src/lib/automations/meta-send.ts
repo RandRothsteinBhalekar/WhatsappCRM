@@ -1,6 +1,7 @@
 import { sendTextMessage, sendTemplateMessage } from '@/lib/whatsapp/meta-api'
 import type { InteractiveMessagePayload } from '@/lib/whatsapp/interactive'
 import {
+  engineSendCtaUrl,
   engineSendInteractiveButtons,
   engineSendInteractiveList,
 } from '@/lib/flows/meta-send'
@@ -54,6 +55,8 @@ interface SendTemplateArgs {
   templateName: string
   language?: string
   params?: string[]
+  /** URL / COPY_CODE button values keyed by button index. */
+  buttonParams?: Record<number, string>
 }
 
 export async function engineSendText(args: SendTextArgs): Promise<{ whatsapp_message_id: string }> {
@@ -97,6 +100,16 @@ export async function engineSendInteractive(
       headerText: payload.header,
       footerText: payload.footer,
       buttons: payload.buttons,
+    })
+  }
+  if (payload.kind === 'cta_url') {
+    return engineSendCtaUrl({
+      ...common,
+      bodyText: payload.body,
+      displayText: payload.display_text,
+      url: payload.url,
+      headerText: payload.header,
+      footerText: payload.footer,
     })
   }
   return engineSendInteractiveList({
@@ -183,6 +196,9 @@ async function sendViaMeta(input: SendInput): Promise<{ whatsapp_message_id: str
         language: input.language,
         template: templateRow ?? undefined,
         params: input.params,
+        messageParams: input.buttonParams
+          ? { body: input.params, buttonParams: input.buttonParams }
+          : undefined,
       })
       return r.messageId
     }

@@ -1129,6 +1129,88 @@ export interface SendInteractiveListArgs {
   contextMessageId?: string
 }
 
+export interface SendCtaUrlArgs {
+  phoneNumberId: string
+  accessToken: string
+  to: string
+  bodyText: string
+  /** Visible label on the URL button (≤ 20 chars). */
+  displayText: string
+  /** Destination opened when the customer taps the button. */
+  url: string
+  headerText?: string
+  footerText?: string
+  contextMessageId?: string
+}
+
+/**
+ * Send an interactive CTA URL message. The customer taps the button
+ * and WhatsApp opens `url` — used for Buy now → checkout.
+ * Only works inside the 24-hour customer service window.
+ */
+export async function sendCtaUrlMessage(
+  args: SendCtaUrlArgs,
+): Promise<MetaSendResult> {
+  const {
+    phoneNumberId, accessToken, to,
+    bodyText, displayText, url: ctaUrl, headerText, footerText, contextMessageId,
+  } = args
+  validateInteractiveBody(bodyText)
+  validateInteractiveHeaderFooter(headerText, footerText)
+  if (!displayText) throw new Error(ti('buttonMissingTitle', { id: 'cta_url' }))
+  if (displayText.length > INTERACTIVE_LIMITS.buttonTitleMaxLength) {
+    throw new Error(
+      ti('buttonTitleTooLong', { title: displayText, max: INTERACTIVE_LIMITS.buttonTitleMaxLength }),
+    )
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(ctaUrl)
+  } catch {
+    throw new Error('CTA URL must be a valid URL.')
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('CTA URL must be http(s).')
+  }
+
+  const interactive: Record<string, unknown> = {
+    type: 'cta_url',
+    body: { text: bodyText },
+    action: {
+      name: 'cta_url',
+      parameters: {
+        display_text: displayText,
+        url: ctaUrl,
+      },
+    },
+  }
+  if (headerText) interactive.header = { type: 'text', text: headerText }
+  if (footerText) interactive.footer = { text: footerText }
+
+  const body: Record<string, unknown> = {
+    messaging_product: 'whatsapp',
+    ...recipientFields(to),
+    type: 'interactive',
+    interactive,
+  }
+  if (contextMessageId) body.context = { message_id: contextMessageId }
+
+  const endpoint = `${META_API_BASE}/${phoneNumberId}/messages`
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) {
+    await throwMetaError(response, `Meta API error: ${response.status}`)
+  }
+  const data = await response.json()
+  return { messageId: data.messages[0].id }
+}
+
 /**
  * Send an interactive message with a tap-to-expand list of selectable
  * rows. Use when there are more options than the 3-button limit allows.

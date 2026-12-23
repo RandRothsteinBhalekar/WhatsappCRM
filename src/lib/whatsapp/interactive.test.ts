@@ -4,6 +4,7 @@ import {
   validateInteractivePayload,
   interactivePayloadPreviewText,
   type InteractiveButtonsPayload,
+  type InteractiveCtaUrlPayload,
   type InteractiveListPayload,
 } from './interactive'
 
@@ -131,6 +132,31 @@ describe('validateInteractivePayload — list', () => {
   })
 })
 
+const validCta: InteractiveCtaUrlPayload = {
+  kind: 'cta_url',
+  body: 'Checkout Olive Grove',
+  display_text: 'Buy now',
+  url: 'https://shop.example/checkout/?add-to-cart=10',
+}
+
+describe('validateInteractivePayload — cta_url', () => {
+  it('accepts a Buy now checkout button', () => {
+    expect(validateInteractivePayload(validCta)).toEqual({ ok: true })
+  })
+
+  it('rejects a missing label or URL', () => {
+    expect(validateInteractivePayload({ ...validCta, display_text: '' }).ok).toBe(false)
+    expect(validateInteractivePayload({ ...validCta, url: '' }).ok).toBe(false)
+    expect(validateInteractivePayload({ ...validCta, url: 'not-a-url' }).ok).toBe(false)
+  })
+
+  it('caps the button label at 20 chars', () => {
+    expect(
+      validateInteractivePayload({ ...validCta, display_text: 'x'.repeat(21) }).ok,
+    ).toBe(false)
+  })
+})
+
 describe('interactivePayloadPreviewText', () => {
   it('returns the trimmed body', () => {
     expect(interactivePayloadPreviewText({ ...validButtons, body: '  Hi  ' })).toBe('Hi')
@@ -138,5 +164,6 @@ describe('interactivePayloadPreviewText', () => {
   it('falls back when body is blank', () => {
     expect(interactivePayloadPreviewText({ ...validButtons, body: '   ' })).toBe('[buttons]')
     expect(interactivePayloadPreviewText({ ...validList, body: '' })).toBe('[list]')
+    expect(interactivePayloadPreviewText({ ...validCta, body: '' })).toBe('[buy button]')
   })
 })

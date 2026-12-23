@@ -68,9 +68,22 @@ export interface InteractiveListPayload {
   sections: InteractiveListSection[]
 }
 
+/** Opens a URL when tapped. Used for the Buy now checkout button. */
+export interface InteractiveCtaUrlPayload {
+  kind: 'cta_url'
+  body: string
+  header?: string
+  footer?: string
+  /** Visible label (≤ 20 chars per Meta). */
+  display_text: string
+  /** Destination URL. Must be http(s). */
+  url: string
+}
+
 export type InteractiveMessagePayload =
   | InteractiveButtonsPayload
   | InteractiveListPayload
+  | InteractiveCtaUrlPayload
 
 export type InteractiveValidation =
   | { ok: true }
@@ -223,7 +236,31 @@ export function validateInteractivePayload(
     return ok()
   }
 
-  return fail('Interactive message must be reply buttons or a list.')
+  if (p.kind === 'cta_url') {
+    const cta = p as InteractiveCtaUrlPayload
+    if (typeof cta.display_text !== 'string' || cta.display_text.trim() === '') {
+      return fail('The Buy button needs a label.')
+    }
+    if (cta.display_text.length > INTERACTIVE_LIMITS.buttonTitleMaxLength) {
+      return fail(
+        `Buy button label exceeds the ${INTERACTIVE_LIMITS.buttonTitleMaxLength}-character limit.`,
+      )
+    }
+    if (typeof cta.url !== 'string' || cta.url.trim() === '') {
+      return fail('The Buy button needs a checkout URL.')
+    }
+    try {
+      const parsed = new URL(cta.url)
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return fail('The Buy button URL must be http(s).')
+      }
+    } catch {
+      return fail('The Buy button URL must be a valid URL.')
+    }
+    return ok()
+  }
+
+  return fail('Interactive message must be reply buttons, a list, or a Buy button.')
 }
 
 /**
@@ -235,5 +272,7 @@ export function interactivePayloadPreviewText(
 ): string {
   const body = payload.body?.trim()
   if (body) return body
-  return payload.kind === 'buttons' ? '[buttons]' : '[list]'
+  if (payload.kind === 'buttons') return '[buttons]'
+  if (payload.kind === 'cta_url') return '[buy button]'
+  return '[list]'
 }

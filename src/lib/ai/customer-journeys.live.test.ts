@@ -8,7 +8,8 @@ import {
   type CatalogueSnapshot,
   type ProductType,
 } from '@/lib/woocommerce/catalogue'
-import { loadAccountCatalogue } from '@/lib/woocommerce/retrieve-products'
+import { orderBuyTarget } from '@/lib/woocommerce/buy-button'
+import { checkoutUrlFor, loadAccountCatalogue } from '@/lib/woocommerce/retrieve-products'
 import { formatQuoteLine } from '@/lib/woocommerce/photo-match-line'
 import { isInventoryRefusal, looksCutOff, productUrls } from '@/lib/woocommerce/reply-guard'
 import { composeGroundedReply } from './compose-reply'
@@ -597,6 +598,20 @@ const JOURNEYS: Journey[] = [
       {
         say: 'Show me Peacock Grove queen 7 piece set',
         expect: { links: 'some', size: 'queen', design: 'Peacock Grove', clean: true },
+      },
+      {
+        say: 'I want to buy this',
+        quotePrevious: true,
+        expect: { handoff: 'allowed', mentionsAny: [/checkout|order|address/i], clean: true },
+      },
+    ],
+  },
+  {
+    name: 'Buying: Olive Grove comforter, swipe "I want to buy this"',
+    turns: [
+      {
+        say: 'Olive Grove comforter price?',
+        expect: { links: 'some', design: 'Olive Grove', clean: true },
       },
       {
         say: 'I want to buy this',
@@ -1726,6 +1741,19 @@ async function runJourney(journey: Journey, run: number): Promise<RunRecord> {
     for (const item of imageItems) {
       const key = normalizePermalink(item.permalink)
       if (sentPhotoKeys.has(key)) problems.push(`re-sent photo ${item.name}`)
+    }
+    if (composed.retrieval.plan.intent === 'order') {
+      const target = orderBuyTarget(composed.retrieval, finalized.text)
+      if (target) {
+        const checkout = checkoutUrlFor(target.item)
+        if (!checkout || target.checkoutUrl !== checkout) {
+          problems.push('Buy CTA checkout URL does not match the selected product')
+        } else if (!finalized.text.includes(checkout) && !composed.handoff) {
+          problems.push('order reply is missing the checkout URL the Buy button opens')
+        }
+      } else if (composed.retrieval.items.filter((item) => item.inStock).length === 1) {
+        problems.push('one-product order reply cannot build a Buy CTA')
+      }
     }
     const displayReply =
       finalized.images.length > 0

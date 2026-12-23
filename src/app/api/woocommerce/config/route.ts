@@ -40,7 +40,7 @@ export async function GET() {
     const { data, error } = await supabase
       .from('woocommerce_configs')
       .select(
-        'store_url, is_active, consumer_key, consumer_secret, restock_template_name, restock_template_language',
+        'store_url, is_active, consumer_key, consumer_secret, restock_template_name, restock_template_language, followup_enabled, followup_template_name, followup_template_language',
       )
       .eq('account_id', accountId)
       .maybeSingle()
@@ -62,6 +62,9 @@ export async function GET() {
       has_consumer_secret: !!data.consumer_secret,
       restock_template_name: data.restock_template_name ?? null,
       restock_template_language: data.restock_template_language ?? 'en_US',
+      followup_enabled: data.followup_enabled !== false,
+      followup_template_name: data.followup_template_name ?? null,
+      followup_template_language: data.followup_template_language ?? 'en_US',
     })
   } catch (err) {
     return toErrorResponse(err)
@@ -161,6 +164,18 @@ export async function POST(request: Request) {
       typeof body.restock_template_language === 'string'
         ? body.restock_template_language.trim() || 'en_US'
         : undefined
+    const followupEnabled =
+      typeof body.followup_enabled === 'boolean' ? body.followup_enabled : undefined
+    const followupTemplateName =
+      typeof body.followup_template_name === 'string'
+        ? body.followup_template_name.trim() || null
+        : body.followup_template_name === null
+          ? null
+          : undefined
+    const followupTemplateLanguage =
+      typeof body.followup_template_language === 'string'
+        ? body.followup_template_language.trim() || 'en_US'
+        : undefined
 
     const upsertRow: Record<string, unknown> = {
       account_id: accountId,
@@ -175,6 +190,15 @@ export async function POST(request: Request) {
     }
     if (restockTemplateLanguage !== undefined) {
       upsertRow.restock_template_language = restockTemplateLanguage
+    }
+    if (followupEnabled !== undefined) {
+      upsertRow.followup_enabled = followupEnabled
+    }
+    if (followupTemplateName !== undefined) {
+      upsertRow.followup_template_name = followupTemplateName
+    }
+    if (followupTemplateLanguage !== undefined) {
+      upsertRow.followup_template_language = followupTemplateLanguage
     }
 
     const { error } = await supabase.from('woocommerce_configs').upsert(
@@ -201,6 +225,10 @@ export async function POST(request: Request) {
           ? restockTemplateName
           : undefined,
       restock_template_language: restockTemplateLanguage,
+      followup_enabled: followupEnabled,
+      followup_template_name:
+        followupTemplateName !== undefined ? followupTemplateName : undefined,
+      followup_template_language: followupTemplateLanguage,
     })
   } catch (err) {
     return toErrorResponse(err)

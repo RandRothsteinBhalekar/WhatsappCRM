@@ -11,6 +11,7 @@ import { buildHandoffSummary } from './handoff'
 import { handoffCustomerMessage } from './handoff-message'
 import { logAiUsage } from './usage'
 import {
+  engineSendCtaUrl,
   engineSendMedia,
   engineSendText,
   loadAccountMetaCredentials,
@@ -18,6 +19,12 @@ import {
 import { sendTypingIndicator } from '@/lib/whatsapp/meta-api'
 import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
 import { enrollStockWaitlist } from '@/lib/woocommerce/waitlist'
+import {
+  BUY_NOW_LABEL,
+  orderBuyTarget,
+  shownFollowupTarget,
+} from '@/lib/woocommerce/buy-button'
+import { enrollPurchaseFollowup } from '@/lib/woocommerce/purchase-followup'
 import { asksToBeNotified, previousAssistantMessage, productUrlsInMessages } from './query'
 
 interface DispatchArgs {
@@ -325,6 +332,57 @@ export async function dispatchInboundToAiReply(
               console.error('[ai auto-reply] caption text fallback failed:', captionErr)
             }
           }
+        }
+        const buyTarget = orderBuyTarget(composed.retrieval, text)
+        if (buyTarget) {
+          try {
+            await engineSendCtaUrl({
+              accountId,
+              userId: configOwnerUserId,
+              conversationId,
+              contactId,
+              bodyText: `Checkout ${buyTarget.item.name}`,
+              displayText: BUY_NOW_LABEL,
+              url: buyTarget.checkoutUrl,
+              aiGenerated: true,
+            })
+          } catch (ctaErr) {
+            console.error('[ai auto-reply] buy button send failed:', ctaErr)
+          }
+        }
+        try {
+          const followTarget = shownFollowupTarget(
+            composed.retrieval,
+            [text, ...imaged.map((img) => img.caption)].join('\n'),
+            imaged.map((img) => img.item),
+          )
+          if (followTarget) {
+            const { data: contactRow } = await db
+              .from('contacts')
+              .select('marketing_opt_out_at')
+              .eq('id', contactId)
+              .maybeSingle()
+            const { data: woo } = await db
+              .from('woocommerce_configs')
+              .select('is_active, followup_enabled')
+              .eq('account_id', accountId)
+              .maybeSingle()
+            if (
+              !contactRow?.marketing_opt_out_at &&
+              woo?.is_active &&
+              woo.followup_enabled !== false
+            ) {
+              await enrollPurchaseFollowup({
+                db,
+                accountId,
+                contactId,
+                conversationId,
+                target: followTarget,
+              })
+            }
+          }
+        } catch (followErr) {
+          console.error('[ai auto-reply] purchase follow-up enroll failed:', followErr)
         }
       } catch (sendErr) {
         // The slot was claimed before the send. A Meta auth failure used to

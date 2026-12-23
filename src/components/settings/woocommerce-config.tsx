@@ -38,6 +38,9 @@ export function WooCommerceConfigCard({
   const [secretEdited, setSecretEdited] = useState(false);
   const [hasKey, setHasKey] = useState(false);
   const [hasSecret, setHasSecret] = useState(false);
+  const [followupEnabled, setFollowupEnabled] = useState(true);
+  const [followupTemplateName, setFollowupTemplateName] = useState('');
+  const [followupTemplateLanguage, setFollowupTemplateLanguage] = useState('en_US');
   const loadedAccountIdRef = useRef<string | null>(null);
 
   const fetchConfig = useCallback(async () => {
@@ -57,6 +60,9 @@ export function WooCommerceConfigCard({
         setHasSecret(data.has_consumer_secret === true);
         setConsumerKey(data.has_consumer_key ? MASKED : '');
         setConsumerSecret(data.has_consumer_secret ? MASKED : '');
+        setFollowupEnabled(data.followup_enabled !== false);
+        setFollowupTemplateName(data.followup_template_name ?? '');
+        setFollowupTemplateLanguage(data.followup_template_language ?? 'en_US');
         setKeyEdited(false);
         setSecretEdited(false);
       } else {
@@ -67,6 +73,9 @@ export function WooCommerceConfigCard({
         setHasSecret(false);
         setConsumerKey('');
         setConsumerSecret('');
+        setFollowupEnabled(true);
+        setFollowupTemplateName('');
+        setFollowupTemplateLanguage('en_US');
         setKeyEdited(false);
         setSecretEdited(false);
       }
@@ -93,6 +102,9 @@ export function WooCommerceConfigCard({
       const payload: Record<string, unknown> = {
         store_url: storeUrl.trim(),
         is_active: isActive,
+        followup_enabled: followupEnabled,
+        followup_template_name: followupTemplateName.trim() || null,
+        followup_template_language: followupTemplateLanguage.trim() || 'en_US',
       };
       if (keyEdited) payload.consumer_key = consumerKey.trim() || null;
       if (secretEdited) payload.consumer_secret = consumerSecret.trim() || null;
@@ -113,6 +125,15 @@ export function WooCommerceConfigCard({
       setHasSecret(data.has_consumer_secret === true);
       setConsumerKey(data.has_consumer_key ? MASKED : '');
       setConsumerSecret(data.has_consumer_secret ? MASKED : '');
+      if (typeof data.followup_enabled === 'boolean') {
+        setFollowupEnabled(data.followup_enabled);
+      }
+      if (data.followup_template_name !== undefined) {
+        setFollowupTemplateName(data.followup_template_name ?? '');
+      }
+      if (data.followup_template_language) {
+        setFollowupTemplateLanguage(data.followup_template_language);
+      }
       setKeyEdited(false);
       setSecretEdited(false);
       toast.success(t('saveSuccess'));
@@ -140,6 +161,9 @@ export function WooCommerceConfigCard({
       setConsumerSecret('');
       setHasKey(false);
       setHasSecret(false);
+      setFollowupEnabled(true);
+      setFollowupTemplateName('');
+      setFollowupTemplateLanguage('en_US');
       setKeyEdited(false);
       setSecretEdited(false);
       toast.success(t('removeSuccess'));
@@ -233,6 +257,42 @@ export function WooCommerceConfigCard({
                 id="woo-active"
                 checked={isActive}
                 onCheckedChange={setIsActive}
+                disabled={disabled}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <div className="space-y-0.5">
+                <Label htmlFor="woo-followup">{t('followupEnable')}</Label>
+                <p className="text-xs text-muted-foreground">{t('followupEnableDesc')}</p>
+              </div>
+              <Switch
+                id="woo-followup"
+                checked={followupEnabled}
+                onCheckedChange={setFollowupEnabled}
+                disabled={disabled}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="woo-followup-template">{t('followupTemplate')}</Label>
+              <Input
+                id="woo-followup-template"
+                value={followupTemplateName}
+                onChange={(e) => setFollowupTemplateName(e.target.value)}
+                placeholder="purchase_followup"
+                disabled={disabled}
+              />
+              <p className="text-xs text-muted-foreground">{t.raw('followupTemplateHint')}</p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="woo-followup-language">{t('followupLanguage')}</Label>
+              <Input
+                id="woo-followup-language"
+                value={followupTemplateLanguage}
+                onChange={(e) => setFollowupTemplateLanguage(e.target.value)}
+                placeholder="en_US"
                 disabled={disabled}
               />
             </div>
