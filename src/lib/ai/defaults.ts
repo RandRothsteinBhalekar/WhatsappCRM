@@ -60,6 +60,15 @@ export const IMAGE_SENTINEL_RE = /\[\[IMAGE:(\d+)\]\]/gi
 /** Max product images the auto-reply bot will send in one turn. */
 export const MAX_IMAGE_PRODUCTS = 3
 
+/**
+ * Highest value the settings form will save for
+ * `auto_reply_max_per_conversation`. Kept in lockstep with the CHECK
+ * constraint in `069_ai_reply_max_cap.sql`. 20 was too low for a real
+ * sales thread: the spinner stopped, auto-reply went quiet, and only
+ * Draft with AI still worked.
+ */
+export const AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT = 200
+
 export function parseImageProductIds(raw: string): {
   text: string
   productIds: number[]

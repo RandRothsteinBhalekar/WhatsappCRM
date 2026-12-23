@@ -1,5 +1,23 @@
+import { readFileSync } from 'node:fs'
 import { describe, it, expect } from 'vitest'
-import { buildSystemPrompt, HANDOFF_SENTINEL } from './defaults'
+import {
+  AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT,
+  buildSystemPrompt,
+  HANDOFF_SENTINEL,
+} from './defaults'
+
+describe('auto-reply cap', () => {
+  it('matches the database check in the cap migration', () => {
+    const sql = readFileSync(
+      'supabase/migrations/069_ai_reply_max_cap.sql',
+      'utf8',
+    )
+    expect(sql).toContain(
+      `BETWEEN 1 AND ${AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT}`,
+    )
+    expect(AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT).toBeGreaterThan(20)
+  })
+})
 
 describe('buildSystemPrompt', () => {
   it('includes a live product catalogue block with permalinks guidance', () => {

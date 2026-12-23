@@ -62,6 +62,7 @@ vi.mock('@/lib/ai/embeddings', () => ({
 
 import { POST } from './route'
 import { __resetRateLimitForTests } from '@/lib/rate-limit'
+import { AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT } from '@/lib/ai/defaults'
 
 function post(body: Record<string, unknown>) {
   return POST(
@@ -149,6 +150,30 @@ describe('POST /api/ai/config stored key reuse', () => {
       provider: 'gemini',
       model: 'gemini-2.0-flash',
       api_key: 'enc:AIza-new',
+    })
+  })
+
+  it('saves a per-conversation cap above the old limit of 20', async () => {
+    const res = await post({
+      provider: 'openai_compatible',
+      model: 'm',
+      base_url: 'https://8.8.8.8/v1',
+      auto_reply_max_per_conversation: 80,
+    })
+    expect(res.status).toBe(200)
+    expect(h.updates[0]).toMatchObject({ auto_reply_max_per_conversation: 80 })
+  })
+
+  it('clamps the per-conversation cap to the allowed range', async () => {
+    const res = await post({
+      provider: 'openai_compatible',
+      model: 'm',
+      base_url: 'https://8.8.8.8/v1',
+      auto_reply_max_per_conversation: 9999,
+    })
+    expect(res.status).toBe(200)
+    expect(h.updates[0]).toMatchObject({
+      auto_reply_max_per_conversation: AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT,
     })
   })
 

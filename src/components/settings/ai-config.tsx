@@ -27,7 +27,10 @@ import {
 import { SettingsPanelHead } from './settings-panel-head';
 import { AiKnowledgeCard } from './ai-knowledge';
 import { WooCommerceConfigCard } from './woocommerce-config';
-import { AI_PROVIDER_DEFAULT_MODEL } from '@/lib/ai/defaults';
+import {
+  AI_PROVIDER_DEFAULT_MODEL,
+  AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT,
+} from '@/lib/ai/defaults';
 import type { AiProvider } from '@/lib/ai/types';
 import type { AccountMember } from '@/types';
 import { fetchAccountMembers, memberLabel } from '@/lib/account/members';
@@ -475,22 +478,27 @@ export function AiConfig() {
               <div>
                 <Label htmlFor="ai-max">{t('maxAutoReplies')}</Label>
                 <p className="text-xs text-muted-foreground">
-                  {t('maxAutoRepliesDesc')}
+                  {t('maxAutoRepliesDesc', {
+                    max: AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT,
+                  })}
                 </p>
               </div>
               <Input
                 id="ai-max"
                 type="number"
                 min={1}
-                max={20}
+                max={AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT}
                 value={maxPerConversation}
                 onChange={(e) =>
                   setMaxPerConversation(
-                    Math.min(20, Math.max(1, Number(e.target.value) || 1)),
+                    Math.min(
+                      AUTO_REPLY_MAX_PER_CONVERSATION_LIMIT,
+                      Math.max(1, Number(e.target.value) || 1),
+                    ),
                   )
                 }
                 disabled={disabled || !autoReplyEnabled}
-                className="w-20"
+                className="w-24"
               />
             </div>
 
