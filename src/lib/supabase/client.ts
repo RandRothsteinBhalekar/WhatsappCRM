@@ -2,10 +2,27 @@
 
 import { createBrowserDb } from "./browser-db";
 import { authClient } from "@/lib/auth/auth-client";
+import {
+  interpretBetterAuthSession,
+  interpretBetterAuthSessionFailure,
+  nextSessionPoll,
+  toCompatSession,
+  type BetterAuthSessionResult,
+  type SessionCheck,
+} from "@/lib/auth/session-check";
 import { createBrowserStorage } from "@/lib/storage/browser-storage";
 import { createBrowserRealtime } from "@/lib/realtime/browser-realtime";
 
 let _client: ReturnType<typeof buildClient> | null = null;
+
+async function readBetterAuthSession(): Promise<SessionCheck> {
+  try {
+    const result = (await authClient.getSession()) as BetterAuthSessionResult;
+    return interpretBetterAuthSession(result);
+  } catch (err) {
+    return interpretBetterAuthSessionFailure(err);
+  }
+}
 
 function buildClient() {
   const db = createBrowserDb();
@@ -20,42 +37,28 @@ function buildClient() {
     removeChannel: realtime.removeChannel.bind(realtime),
     auth: {
       async getSession() {
-        const { data } = await authClient.getSession();
-        const session = data?.session as
-          | { token?: string; user?: { id: string; email: string; name?: string } }
-          | null
-          | undefined;
-        const user = data?.user ?? session?.user;
-        if (!session || !user) {
+        const check = await readBetterAuthSession();
+        if (check.status === "unavailable") {
+          return { data: { session: null }, error: { message: check.message } };
+        }
+        if (check.status === "signed_out") {
           return { data: { session: null }, error: null };
         }
         return {
-          data: {
-            session: {
-              access_token: session.token || "session",
-              user: {
-                id: user.id,
-                email: user.email,
-                user_metadata: { full_name: user.name },
-                app_metadata: {},
-              },
-            },
-          },
+          data: { session: toCompatSession(check.user, check.session) },
           error: null,
         };
       },
       async getUser() {
-        const { data } = await authClient.getSession();
-        if (!data?.user) return { data: { user: null }, error: null };
+        const check = await readBetterAuthSession();
+        if (check.status === "unavailable") {
+          return { data: { user: null }, error: { message: check.message } };
+        }
+        if (check.status === "signed_out") {
+          return { data: { user: null }, error: null };
+        }
         return {
-          data: {
-            user: {
-              id: data.user.id,
-              email: data.user.email,
-              user_metadata: { full_name: data.user.name },
-              app_metadata: {},
-            },
-          },
+          data: { user: toCompatSession(check.user, check.session).user },
           error: null,
         };
       },
@@ -161,48 +164,35 @@ function buildClient() {
       },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       onAuthStateChange(callback: (event: string, session: any) => void) {
-        const unsub = authClient.useSession; // placeholder — see subscribe below
-        void unsub;
         let lastId: string | null | undefined = undefined;
-        const id = setInterval(async () => {
-          const { data } = await authClient.getSession();
-          const uid = data?.user?.id ?? null;
-          if (uid !== lastId) {
-            lastId = uid;
-            callback(
-              uid ? "SIGNED_IN" : "SIGNED_OUT",
-              data?.session
-                ? {
-                    user: {
-                      id: data.user!.id,
-                      email: data.user!.email,
-                      user_metadata: { full_name: data.user!.name },
-                    },
-                  }
-                : null,
-            );
+        let inFlight = false;
+        let stopped = false;
+        let initial = true;
+
+        const tick = async () => {
+          if (stopped || inFlight) return;
+          inFlight = true;
+          try {
+            const check = await readBetterAuthSession();
+            if (stopped) return;
+            const next = nextSessionPoll(lastId, check, { initial });
+            lastId = next.lastId;
+            if (check.status !== "unavailable") initial = false;
+            if (next.emit) callback(next.emit.event, next.emit.session);
+          } finally {
+            inFlight = false;
           }
-        }, 2000);
-        // Immediate check
-        void authClient.getSession().then(({ data }) => {
-          lastId = data?.user?.id ?? null;
-          callback(
-            lastId ? "INITIAL_SESSION" : "SIGNED_OUT",
-            data?.session
-              ? {
-                  user: {
-                    id: data.user!.id,
-                    email: data.user!.email,
-                    user_metadata: { full_name: data.user!.name },
-                  },
-                }
-              : null,
-          );
-        });
+        };
+
+        void tick();
+        const id = setInterval(() => void tick(), 2000);
         return {
           data: {
             subscription: {
-              unsubscribe: () => clearInterval(id),
+              unsubscribe: () => {
+                stopped = true;
+                clearInterval(id);
+              },
             },
           },
         };

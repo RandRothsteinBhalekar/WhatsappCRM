@@ -260,14 +260,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const supabase = createClient();
     let mounted = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let sessionResolved = false;
 
-    const safetyTimer = setTimeout(() => {
-      if (mounted) {
-        console.warn("[AuthProvider] getSession() timed out after 3s");
-        setLoading(false);
-        setProfileLoading(false);
+    const applySignedIn = (currentUser: User) => {
+      sessionResolved = true;
+      setUser(currentUser);
+      setLoading(false);
+      // Don't block session loading on profile fetch — chrome
+      // (header, sidebar) can render from the user object alone,
+      // profile enriches async. Callers that need to branch on
+      // profile data gate on `profileLoading` instead.
+      if (currentUser.id !== lastFetchedUserIdRef.current) {
+        fetchProfile(currentUser.id);
       }
-    }, 3000);
+    };
+
+    const applySignedOut = () => {
+      sessionResolved = true;
+      setUser(null);
+      lastFetchedUserIdRef.current = null;
+      setProfile(null);
+      setAccount(null);
+      setProfileLoading(false);
+      setLoading(false);
+    };
+
+    const scheduleRetry = () => {
+      if (!mounted || sessionResolved || retryTimer) return;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void init();
+      }, 1500);
+    };
 
     const init = async () => {
       try {
@@ -276,58 +301,60 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           error,
         } = await supabase.auth.getSession();
 
-        if (error) console.error("[AuthProvider] getSession error:", (error as { message?: string }).message);
-
         if (!mounted) return;
-        const currentUser = session?.user ?? null;
-        setUser(currentUser);
 
+        // A failed check is not a logout. Keep the spinner up and retry
+        // instead of blanking the dashboard and bouncing through /login.
+        if (error) {
+          console.error(
+            "[AuthProvider] getSession error:",
+            (error as { message?: string }).message,
+          );
+          scheduleRetry();
+          return;
+        }
+
+        const currentUser = session?.user ?? null;
         if (currentUser) {
-          // Don't block session loading on profile fetch — chrome
-          // (header, sidebar) can render from the user object alone,
-          // profile enriches async. Callers that need to branch on
-          // profile data gate on `profileLoading` instead.
-          fetchProfile(currentUser.id);
+          applySignedIn(currentUser);
         } else {
           // No user → no profile to load. Flip profileLoading off so
           // pages that gate on it don't wait forever on the logged-out
           // path (the route guard or redirect should fire instead).
-          setProfileLoading(false);
+          applySignedOut();
         }
       } catch (err) {
         console.error("[AuthProvider] init threw:", err);
-      } finally {
-        if (mounted) setLoading(false);
-        clearTimeout(safetyTimer);
+        if (mounted) scheduleRetry();
       }
     };
 
-    init();
+    const safetyTimer = setTimeout(() => {
+      if (mounted && !sessionResolved) {
+        console.warn("[AuthProvider] getSession() still unresolved after 3s");
+        scheduleRetry();
+      }
+    }, 3000);
+
+    void init();
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
       if (!mounted) return;
       const currentUser = (session as { user?: User } | null)?.user ?? null;
-      setUser(currentUser);
 
       if (currentUser) {
-        if (currentUser.id !== lastFetchedUserIdRef.current) {
-          fetchProfile(currentUser.id);
-        }
+        applySignedIn(currentUser);
       } else {
-        lastFetchedUserIdRef.current = null;
-        setProfile(null);
-        setAccount(null);
-        setProfileLoading(false);
+        applySignedOut();
       }
-
-      setLoading(false);
     });
 
     return () => {
       mounted = false;
       clearTimeout(safetyTimer);
+      if (retryTimer) clearTimeout(retryTimer);
       subscription.unsubscribe();
     };
   }, [fetchProfile]);
