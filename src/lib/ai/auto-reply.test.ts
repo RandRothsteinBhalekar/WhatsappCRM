@@ -22,7 +22,7 @@ const h = vi.hoisted(() => ({
     claim: true as boolean,
     updatePayload: null as Record<string, unknown> | null,
     rpcCalls: [] as { name: string; args: unknown }[],
-    latestInbound: [] as { message_id: string }[],
+    latestInbound: [] as { message_id: string; created_at?: string; content_type?: string }[],
   },
 }))
 
@@ -54,6 +54,7 @@ vi.mock('@/lib/woocommerce/waitlist', () => ({
 }))
 vi.mock('@/lib/woocommerce/purchase-followup', () => ({
   enrollPurchaseFollowup: h.enrollPurchaseFollowup,
+  cancelPurchaseFollowup: vi.fn(),
 }))
 vi.mock('./admin-client', () => ({
   supabaseAdmin: () => ({
@@ -528,6 +529,35 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     expect(h.engineSendText).not.toHaveBeenCalled()
   })
 
+  it('gives a returning customer a fresh reply allowance', async () => {
+    h.state.conv = { assigned_agent_id: null, ai_autoreply_disabled: false, ai_reply_count: 3 }
+    h.state.latestInbound = [{ message_id: 'wamid.inbound-1', created_at: '2020-01-01T00:00:00Z' }]
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.state.updatePayload).toEqual({ ai_reply_count: 0 })
+    expect(h.engineSendText).toHaveBeenCalledOnce()
+  })
+
+  it('answers an unreadable message without calling the model', async () => {
+    await dispatchInboundToAiReply({ ...ARGS, cannedReply: 'Please type that.' })
+    expect(h.generateReply).not.toHaveBeenCalled()
+    expect(h.engineSendText).toHaveBeenCalledWith(expect.objectContaining({ text: 'Please type that.' }))
+  })
+
+  it('still replies when only a button tap arrived after', async () => {
+    h.state.latestInbound = [{ message_id: 'wamid.tap', content_type: 'interactive' }, { message_id: 'wamid.inbound-1' }]
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).toHaveBeenCalledOnce()
+  })
+
+  it('does not confirm a waitlist signup that failed', async () => {
+    h.buildConversationContext.mockResolvedValue([{ role: 'user', content: 'Notify me when Herbarium is back' }])
+    h.retrieveCatalogue.mockResolvedValue(retrieval(['Notify me for Herbarium']))
+    h.generateReply.mockResolvedValue({ text: 'Sure! [[WAITLIST:14]] We will notify you.', handoff: false })
+    h.enrollStockWaitlist.mockResolvedValue({ enrolled: false, failed: true })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText.mock.calls[0][0].text).toMatch(/couldn't set up/)
+  })
+
   it('skips when there is nothing to reply to', async () => {
     h.buildConversationContext.mockResolvedValue([])
     await dispatchInboundToAiReply(ARGS)
@@ -669,7 +699,7 @@ describe('dispatchInboundToAiReply — handoff', () => {
 })
 
 describe('dispatchInboundToAiReply — buy button and follow-up', () => {
-  it('sends a Buy now button after a one-product order reply', async () => {
+  it('sends a one-product order reply as a single Buy now message', async () => {
     const comforter = snap.items.find((item) => item.type === 'comforter')!
     const cat = retrieval([
       'What is comforters?',
@@ -695,6 +725,30 @@ describe('dispatchInboundToAiReply — buy button and follow-up', () => {
         url: `https://shop.example/checkout/?add-to-cart=${comforter.id}`,
       }),
     )
+    expect(h.engineSendText).not.toHaveBeenCalled()
+    expect(h.engineSendCtaUrl.mock.calls[0][0].bodyText).not.toMatch(/https?:/)
+    expect(h.enrollPurchaseFollowup).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: expect.objectContaining({
+          checkoutUrl: `https://shop.example/checkout/?add-to-cart=${comforter.id}`,
+        }),
+      }),
+    )
+  })
+
+  it('sends the checkout link as text when the button fails', async () => {
+    const cat = retrieval(['What is comforters?', 'Ok looks good need to place order'])
+    h.retrieveCatalogue.mockResolvedValue(cat)
+    h.buildConversationContext.mockResolvedValue([
+      { role: 'user', content: 'Ok looks good need to place order' },
+    ])
+    h.generateReply.mockResolvedValue({ text: 'Great choice! Tap Buy now.', handoff: false })
+    h.engineSendCtaUrl.mockRejectedValueOnce(new Error('rejected'))
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).toHaveBeenCalledOnce()
+    const sent = h.engineSendText.mock.calls[0][0].text as string
+    expect(sent).toContain(`add-to-cart=${cat.items[0].id}`)
+    expect(sent).not.toMatch(/Buy now/)
     expect(h.enrollPurchaseFollowup).toHaveBeenCalled()
   })
 

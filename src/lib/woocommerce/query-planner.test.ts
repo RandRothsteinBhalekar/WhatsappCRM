@@ -165,6 +165,23 @@ describe('planConversation — intents', () => {
     expect(planConversation(['show sets 100 se kam']).maxPrice).toBe(100)
   })
 
+  it('recognises common ways of saying they want to buy', () => {
+    const designs = ['Blossom Drift']
+    for (const text of [
+      'I want to buy only the Blossom Drift 5-Piece Set Sky Blossom',
+      'I want to buy Blossom Drift',
+      "I'd like to purchase Blossom Drift",
+      'buy Blossom Drift',
+      'how can I buy',
+      'ye wala le lunga',
+    ]) {
+      expect(planConversation([text], { designs }).intent, text).toBe('order')
+    }
+    for (const text of ["I don't want to buy this", 'before I buy, is it cotton?']) {
+      expect(planConversation([text], { designs }).intent, text).not.toBe('order')
+    }
+  })
+
   it('leaves order-status questions as none', () => {
     expect(planConversation(['where is my order?']).intent).toBe('none')
     expect(planConversation(['track my order']).intent).toBe('none')

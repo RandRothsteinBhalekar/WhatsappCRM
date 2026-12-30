@@ -1,22 +1,32 @@
 import type { SupabaseClient } from '@/lib/db/supabase-types'
 import {
   buildOrderReply,
+  quantityNote,
   retrieveCatalogue,
-  type CatalogueCustomer,
   type ProductRetrieval,
 } from '@/lib/woocommerce/retrieve-products'
+import {
+  buyButtonReply,
+  orderBuyTarget,
+  type BuyButtonReply,
+} from '@/lib/woocommerce/buy-button'
 import { buildProductListReply, guardProductReply, productUrls } from '@/lib/woocommerce/reply-guard'
+import { approvedInstructions, claimRetryInstruction, unsupportedClaim } from './claim-guard'
+import { asksForHuman, customerWords, endsPurchase, isComplaint, isHinglish, isTracking } from './customer-intent'
+import { hesitates } from '@/lib/woocommerce/shopper-language'
 import { buildSystemPrompt } from './defaults'
 import { AUTO_REPLY_RATE_LIMIT_WAIT_MS, generateReply } from './generate'
-import { asksForTeamOnly, mustHandOff } from './handoff-message'
+import { acceptsHandoffOffer, asksForTeamOnly, mustHandOff, openSupportIssue } from './handoff-message'
 import { retrieveKnowledge } from './knowledge'
 import {
+  asksToBeNotified,
   lastBotTurnProductUrls,
   latestUserMessage,
   previousAssistantMessage,
   previousAssistantMessages,
   productUrlsInMessages,
   recentCustomerTurns,
+  repliesBeforeTurns,
 } from './query'
 import {
   AiError,
@@ -44,6 +54,16 @@ export interface ComposedReply {
   /** One entry per provider call (2 after a retry). */
   usages: (AiUsage | null)[]
   retrieval: ProductRetrieval
+  /** Auto-reply only: send this one button message instead of `text`. */
+  buyButton?: BuyButtonReply
+}
+
+interface ComposeArgs {
+  db: SupabaseClient
+  accountId: string
+  config: AiConfig
+  messages: ChatMessage[]
+  mode: 'draft' | 'auto_reply'
 }
 
 /**
@@ -53,31 +73,74 @@ export interface ComposedReply {
  * writes anything; callers own delivery, handoff side effects and usage
  * logging.
  */
-export async function composeGroundedReply(args: {
-  db: SupabaseClient
-  accountId: string
-  config: AiConfig
-  messages: ChatMessage[]
-  mode: 'draft' | 'auto_reply'
-  /** When set, name and phone already on the contact are added to an order reply. */
-  contactId?: string | null
-}): Promise<ComposedReply> {
+export async function composeGroundedReply(args: ComposeArgs): Promise<ComposedReply> {
+  const reply = await composeReply(args)
+  if (args.mode === 'auto_reply' && reply.text && openSupportIssue(args.messages)) {
+    reply.text = reply.text.replace(/\b(?:so\s+(?:that\s+)?i\s+can|(?:and\s+)?i(?:['’]ll|\s+will))\s+(?:check|look\s+(?:into|up)|track)(?:\s+(?:on|into|up))?(?:\s+(?:that|this|it|your\s+order|the\s+status))?(?:\s+for\s+you)?/i, (m) => (/^so/i.test(m) ? 'so our team can check it' : 'and our team can check it'))
+  }
+  if (args.mode !== 'auto_reply' || reply.handoff || !reply.text.trim()) return reply
+  const target = orderBuyTarget(reply.retrieval, reply.text)
+  if (!target) return reply
+  const quantity = reply.retrieval.plan.quantity
+  const buy = buyButtonReply(target, reply.text, reply.retrieval.plan.hinglish)
+  if (quantity && quantity > 1 && !/quantity|cart|मात्रा/i.test(buy.body)) {
+    const note = quantityNote(quantity)
+    if (buy.body.length + note.length < 1000) buy.body = `${buy.body}\n\n${note}`
+    if (!buy.fallbackText.includes(note)) buy.fallbackText = `${buy.fallbackText}\n\n${note}`
+  }
+  return { ...reply, buyButton: buy }
+}
+
+/** Facts and rows for a reply that gets a button: the model is given no URL to copy. */
+function withoutLinks(lines: string[]): string[] {
+  return lines.map((line) =>
+    line
+      .replace(/Checkout link, with the item already added: \S+?\.(?=\s|$)\s*/, '')
+      .replace('Confirm the name, price, and this exact URL.', 'Confirm the name and price.')
+      .replace(/\s*\|\s*(?:Checkout: )?https?:\/\/\S+/g, '')
+      .replace(/\s*\|\s*Image URL[^|]*/g, ''),
+  )
+}
+
+async function composeReply(args: ComposeArgs): Promise<ComposedReply> {
   const { db, accountId, config, messages, mode } = args
 
   const previousAssistant = previousAssistantMessage(messages)
   const previousAssistants = previousAssistantMessages(messages)
   const shownUrls = productUrlsInMessages(messages)
+  const turns = recentCustomerTurns(messages)
+  const repliesBefore = repliesBeforeTurns(messages)
+  // "yes" means whatever the bot just offered.
+  turns.forEach((turn, i) => {
+    if (i === 0 || !ACCEPTS_RE.test(turn)) return
+    if (acceptsOrderOffer(turn, repliesBefore[i])) turns[i] = 'I want to buy this'
+    else if (PHOTO_OFFER_RE.test(repliesBefore[i] ?? '')) turns[i] = 'photos please'
+  })
+  const last = latestUserMessage(messages)
+  const words = customerWords(last)
+  // "How long will it take?" only makes sense next to the message before it.
+  const knowledgeAsk = words.split(/\s+/).length <= 6 && turns.length > 1 ? `${customerWords(turns[turns.length - 2])} ${words}` : words || last
   const [knowledge, retrieval] = await Promise.all([
-    retrieveKnowledge(db, accountId, config, latestUserMessage(messages)),
-    loadContact(db, args.contactId).then((customer) =>
-      retrieveCatalogue(db, accountId, recentCustomerTurns(messages), {
-        citedPermalinks: productUrls(previousAssistant ?? ''),
-        customer,
-        anchorUrls: lastBotTurnProductUrls(messages),
-        shownUrls,
-      }),
-    ),
+    retrieveKnowledge(db, accountId, config, knowledgeAsk),
+    retrieveCatalogue(db, accountId, turns, {
+      repliesBefore,
+      notify: mode === 'auto_reply' && asksToBeNotified(messages),
+      citedPermalinks: productUrls(previousAssistant ?? ''),
+      anchorUrls: lastBotTurnProductUrls(messages),
+      shownUrls,
+    }),
   ])
+
+  // A request for a person, a bulk order or a complaint with its order
+  // number always reaches the team, whatever the model would have said.
+  if (mode === 'auto_reply' && mustHandOff(messages)) {
+    const reason = asksForTeamOnly(messages) ? 'team_only' : asksForHuman(last) || acceptsHandoffOffer(messages) ? 'human' : 'support'
+    return { text: '', handoff: true, handoffReason: reason, outcome: 'handoff', usages: [], retrieval }
+  }
+
+  if (retrieval.plan.notify && retrieval.answer) {
+    return { text: retrieval.answer, handoff: false, outcome: 'model', usages: [], retrieval }
+  }
 
   if (retrieval.plan.unsupportedProduct === 'pillowcase' && retrieval.headline) {
     return {
@@ -89,13 +152,47 @@ export async function composeGroundedReply(args: {
     }
   }
 
+  const buyButton = mode === 'auto_reply' && orderBuyTarget(retrieval) != null
+  const hinglish = isHinglish(words) || (words.split(/\s+/).length <= 5 && isHinglish(turns.slice(-3).join(' ')))
+  if (hinglish) retrieval.plan.hinglish = true
+  const issue = retrieval.plan.intent === 'none' ? openSupportIssue(messages) : null
+  const guidance: string[] = []
+  if (/[\u0900-\u097F]/.test(words)) guidance.push('Write the whole reply in Hindi, in Devanagari script, even where examples are in English.')
+  else if (hinglish) guidance.push('Write the whole reply in Hinglish (Hindi in Latin letters), as the customer does, even where examples are in English.')
+  if (issue) {
+    guidance.push(
+      issue === 'complaint'
+        ? `The customer has a problem with an order. Apologise briefly and ask for their order number${turns.some((t) => /Customer sent a product photo/.test(t)) ? ' (they already sent a photo, so do not ask for one)' : ', and a photo if something is damaged'}. Say our team will look into it; do not say you will check it yourself. Do not sell anything.`
+        : 'The customer is asking about an existing order. Ask for their order number so our team can check it. Do not guess its status or say that you will check it yourself.',
+    )
+  } else if (retrieval.plan.intent === 'none' && (endsPurchase(words) || hesitates(words))) {
+    guidance.push('The customer is pausing, declining or has already ordered. Reply briefly and warmly. Do not list products or push.')
+  }
   const systemPrompt = buildSystemPrompt({
     userPrompt: config.systemPrompt,
     mode,
     knowledge,
-    products: retrieval.excerpts,
-    catalogueFacts: retrieval.facts,
+    products: buyButton ? withoutLinks(retrieval.excerpts) : retrieval.excerpts,
+    catalogueFacts: buyButton ? withoutLinks(retrieval.facts) : retrieval.facts,
+    buyButton,
+    store: retrieval.store,
+    guidance,
+    focused: retrieval.focused && retrieval.plan.pick == null,
   })
+  const claims = {
+    retrieval,
+    approved: [approvedInstructions(config.systemPrompt), ...knowledge].join('\n'),
+    customer: turns.join('\n'),
+    latest: words,
+    history: previousAssistants.join('\n'),
+  }
+  const checkClaims =
+    mode === 'auto_reply' && retrieval.store
+      ? (text: string) => {
+          const claim = unsupportedClaim(text, claims)
+          return claim ? claimRetryInstruction(claim) : null
+        }
+      : undefined
   const sharedUrls = shownUrls
   const usages: (AiUsage | null)[] = []
   const handoff = (reason: string): ComposedReply => {
@@ -105,10 +202,7 @@ export async function composeGroundedReply(args: {
     if (!mustHandOff(messages)) {
       const alt = orderReply() ?? catalogueReply()
       if (alt) return { ...alt, handoffReason: reason }
-      const last = latestUserMessage(messages)
-      const text = isComplaintTurn(last)
-        ? "I'm sorry about this. Please send your order number, and a photo if something arrived damaged, and I'll pass it to the team."
-        : "I don't have that detail here, so I can't confirm it. Tell me the size or product you want and I'll help with that."
+      const text = retrieval.answer || fallbackText(reason, words, issue, hinglish, previousAssistant)
       return { text, handoff: false, outcome: 'fallback', handoffReason: reason, usages, retrieval }
     }
     return {
@@ -120,15 +214,12 @@ export async function composeGroundedReply(args: {
       retrieval,
     }
   }
-  // Bulk, trade and custom orders are the team's call. A reply that says
-  // "our team can help" without pausing the bot never reaches the team.
-  if (mode === 'auto_reply' && asksForTeamOnly(messages)) return handoff('team_only')
   // Buying is not a reason to pause the bot. A handoff or an empty draft
   // becomes the checkout message instead.
   const orderReply = (): ComposedReply | null => {
     if (retrieval.plan.intent !== 'order') return null
     return {
-      text: buildOrderReply(retrieval.items, retrieval.customer),
+      text: buildOrderReply(retrieval.items, retrieval.plan.quantity),
       handoff: false,
       outcome: 'fallback',
       usages,
@@ -143,10 +234,13 @@ export async function composeGroundedReply(args: {
   const answerableProductAsk =
     retrieval.configured &&
     (intent === 'search' || intent === 'browse' || intent === 'colors' || intent === 'sizes') &&
-    !asksForHuman(messages) &&
+    !asksForHuman(last) &&
     !asksForTeamOnly(messages)
   const catalogueReply = (): ComposedReply | null => {
     if (!answerableProductAsk) return null
+    if (retrieval.answer && !retrieval.plan.wantsPhotos) {
+      return { text: retrieval.answer, handoff: false, outcome: 'fallback', usages, retrieval }
+    }
     const list = buildProductListReply(retrieval)
     const miss =
       retrieval.match === 'none'
@@ -206,6 +300,7 @@ export async function composeGroundedReply(args: {
       previousAssistant,
       previousAssistants,
       sharedUrls,
+      checkClaims,
       allowRetry: false,
     })
     if (checked.action !== 'send') return insteadOfHandoff(reason)
@@ -224,6 +319,7 @@ export async function composeGroundedReply(args: {
     previousAssistant,
     previousAssistants,
     sharedUrls,
+    checkClaims,
     allowRetry: true,
   })
   if (verdict.action === 'send') {
@@ -250,6 +346,7 @@ export async function composeGroundedReply(args: {
     previousAssistant,
     previousAssistants,
     sharedUrls,
+    checkClaims,
     allowRetry: false,
   })
   if (final.action !== 'send') {
@@ -267,41 +364,48 @@ export async function composeGroundedReply(args: {
 const ANSWER_INSTEAD_OF_HANDOFF =
   'Do not hand off this time. The customer asked about our products and the catalogue facts above are what we stock. If they asked for something the facts do not show (a print, motif, colour, size, material or feature), say plainly that we do not have it, then offer the closest products listed above. If they also asked about gift wrapping, cash on delivery, pickup or a delivery date and the knowledge base does not confirm it, say you cannot confirm that part and do not guess. Never invent products, prices or policies.'
 
-function isComplaintTurn(text: string): boolean {
-  return /\b(?:torn|damaged|defect(?:ive)?|broken|wrong\s+item|faded|refund|return|exchange|nikal gaya|came out)\b/i.test(
-    text,
-  )
+const ACCEPTS_RE = /^\s*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please|haan?|ha|ji|go\s+ahead)(?:[\s,]+(?:please|pls|sure|thanks|do\s+that|go\s+ahead))*[\s!.]*$/i
+const ORDER_OFFER_RE = /\b(?:would\s+you\s+like|shall\s+i|want\s+me\s+to|do\s+you\s+want|ready|interested)\b[^.?!]*\b(?:order|buy|purchase|checkout|(?:go|head|proceed)\s+to\s+check\s*out|check\s*out\s+now|cart|go\s+ahead|proceed)\b[^.?!]*\?/i
+
+const PHOTO_OFFER_RE = /\b(?:would\s+you\s+like|want|shall\s+i|like\s+to)\b[^.?!]*\b(?:photos?|pics?|pictures?|images?|how\s+it\s+looks|see\s+(?:a\s+few|some|our|the)\s+(?:\w+\s+)?(?:designs?|options?))\b[^.?!]*\?/i
+
+/** "yes" to "Would you like to order this?" */
+function acceptsOrderOffer(turn: string, reply: string | undefined): boolean {
+  return !!reply && ACCEPTS_RE.test(turn) && ORDER_OFFER_RE.test(reply) && !/\bor\b[^.?!]*\?/i.test(reply)
 }
 
-const ASKS_HUMAN_RE =
-  /\b(?:human|person|agent|someone|somebody|staff|manager|call\s+me|speak|talk|insaan|kisi\s+se\s+baat|baat\s+karni)\b/i
-
-/** The customer asked for a person. That still pauses the bot. */
-function asksForHuman(messages: ChatMessage[]): boolean {
-  const last = latestUserMessage(messages)
-  const quoted = last.match(/^\[Customer replied to: "[^"\n]*"\]\s*/i)?.[0] ?? ''
-  return ASKS_HUMAN_RE.test(last.slice(quoted.length))
-}
-
-async function loadContact(
-  db: SupabaseClient,
-  contactId: string | null | undefined,
-): Promise<CatalogueCustomer | null> {
-  if (!contactId) return null
-  try {
-    const { data, error } = await db
-      .from('contacts')
-      .select('name, phone')
-      .eq('id', contactId)
-      .maybeSingle()
-    if (error || !data) return null
-    const row = data as { name?: string | null; phone?: string | null }
-    const name = typeof row.name === 'string' ? row.name.trim() : ''
-    const phone = typeof row.phone === 'string' ? row.phone.trim() : ''
-    if (!name && !phone) return null
-    return { name: name || null, phone: phone || null }
-  } catch (err) {
-    console.error('[ai] contact lookup for order reply failed:', err)
-    return null
+/** What to send when the model gave nothing usable and no product answers it. */
+function fallbackText(
+  reason: string,
+  words: string,
+  issue: 'complaint' | 'tracking' | null,
+  hinglish: boolean,
+  previous: string | null,
+): string {
+  if (issue === 'complaint' || isComplaint(words)) {
+    return hinglish
+      ? 'Iske liye maafi chahte hain. Apna order number bhejiye, aur nuksan hua ho to photo bhi, taaki team dekh sake.'
+      : "I'm sorry about this. Please send your order number, and a photo if something arrived damaged, and I'll pass it to the team."
   }
+  if (issue === 'tracking' || isTracking(words)) {
+    return hinglish
+      ? 'Apna order number bhejiye, taaki hamari team aapka order check kar sake.'
+      : "Please send your order number and I'll pass it to our team to check."
+  }
+  if (endsPurchase(words) || hesitates(words)) {
+    return hinglish ? 'Koi baat nahi! Zaroorat ho to yahin message kijiye. 😊' : 'No problem at all! Message us here whenever you need anything. 😊'
+  }
+  if (reason === 'provider_error') {
+    return "Sorry, I'm having a little trouble right now. Please try again in a minute, or tell me the size or product you want."
+  }
+  const options = hinglish
+    ? [
+        "Maaf kijiye, ye main abhi confirm nahi kar sakta. Aap hamari team se baat karne ke liye keh sakte hain.",
+        'Is baare mein hamari team hi sahi jaankari de sakti hai. "Team se baat karni hai" likhiye.',
+      ]
+    : [
+        "I can't confirm that here, sorry. You can ask to speak to our team and they'll help, or tell me the size or product you want.",
+        "That's one for our team to answer. Just say you'd like to speak to someone and I'll connect you.",
+      ]
+  return options.find((o) => o !== previous) ?? options[0]
 }

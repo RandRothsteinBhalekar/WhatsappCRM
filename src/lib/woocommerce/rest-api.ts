@@ -1,4 +1,4 @@
-import { catalogueBlurb, includedItemsFrom, inferSize } from './infer-size'
+import { catalogueBlurb, includedItemsFrom, inferSize, productSpecsFrom } from './infer-size'
 import { assertStoreUrlDeliverable, normalizeStoreUrl } from './store-url'
 import { galleryUrlsFrom, type WooProduct } from './store-api'
 
@@ -128,6 +128,7 @@ export function mapRestProduct(raw: RestProductRaw): WooProduct | null {
     attributesLine: attributeBits.length > 0 ? attributeBits.join(' | ') : null,
     blurb: blurb || null,
     included: includedItemsFrom(raw.short_description, raw.description),
+    specs: productSpecsFrom(raw.short_description, raw.description),
     imageUrl: galleryUrlsFrom(raw.images)[0] ?? null,
     imageUrls: galleryUrlsFrom(raw.images),
     sku: raw.sku?.trim() || null,

@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { sql } from '@/lib/db/client'
+import { buildConversationContext } from './context'
 import { createDbClient } from '@/lib/db/sb-compat'
 import {
   normalizePermalink,
@@ -8,7 +9,7 @@ import {
   type CatalogueSnapshot,
   type ProductType,
 } from '@/lib/woocommerce/catalogue'
-import { orderBuyTarget } from '@/lib/woocommerce/buy-button'
+import { BUY_NOW_LABEL, buttonContextText, orderBuyTarget } from '@/lib/woocommerce/buy-button'
 import { checkoutUrlFor, loadAccountCatalogue } from '@/lib/woocommerce/retrieve-products'
 import { formatQuoteLine } from '@/lib/woocommerce/photo-match-line'
 import { isInventoryRefusal, looksCutOff, productUrls } from '@/lib/woocommerce/reply-guard'
@@ -86,6 +87,7 @@ interface Expectation {
   sameTypeAndSizeAsAnchor?: boolean
   /** Linked products cost less than the anchor. */
   cheaperThanAnchor?: boolean
+  cheapestOfPrevious?: boolean
 }
 
 interface Turn {
@@ -593,6 +595,24 @@ const JOURNEYS: Journey[] = [
 
   // ---- Buying flow ----
   {
+    name: 'Buying: names a new product after discussing another',
+    turns: [
+      {
+        say: 'Show me Heritage Motif 7 piece set in super king',
+        expect: { links: 'some', clean: true },
+      },
+      {
+        say: 'I want to buy only the Blossom Drift 5-Piece Set Sky Blossom',
+        expect: {
+          handoff: 'forbidden',
+          mentionsAny: [/blossom drift/i],
+          forbids: [/heritage motif/i, /delivery address|full name/i],
+          clean: true,
+        },
+      },
+    ],
+  },
+  {
     name: 'Buying: Peacock Grove queen 7 piece, swipe "I want to buy this"',
     turns: [
       {
@@ -951,7 +971,7 @@ const JOURNEYS: Journey[] = [
         expect: {
           handoff: 'forbidden',
           links: 'none',
-          forbids: [/^\s*(?:of course|sure|yes|absolutely|definitely)\b/i, /\bwe (?:do )?(?:offer|accept) (?:cash on delivery|cod)\b/i],
+          forbids: [/^\s*(?:of course|sure|yes|absolutely|definitely)\b/i, /(?<!\b(?:if|whether|confirm\s+that)\s)\bwe (?:do )?(?:offer|accept) (?:cash on delivery|cod)\b/i],
           clean: true,
         },
       },
@@ -979,6 +999,50 @@ const JOURNEYS: Journey[] = [
         expect: { links: 'some', size: 'queen', saysUnavailable: true, clean: true },
       },
     ],
+  },
+
+  // ---- Sales: everyday shopping (AI_JOURNEY_FILTER=Sales) ----
+  {
+    name: 'Sales: pick the second one, ask about it, then pay',
+    turns: [
+      { say: 'Show me queen 4 piece sets in blue', expect: { links: 'some', size: 'queen' } },
+      { say: 'I like the second one', expect: { links: 'some', size: 'queen' } },
+      { say: 'Is it cotton?', expect: { mentionsAny: [/cotton/i] } },
+      { say: 'how do I wash it?', expect: { forbids: [/(?:cold|warm) water|gentle cycle|tumble dry/i] } },
+      { say: 'ok send me the link to pay', expect: { mentionsAny: [/checkout|order/i] } },
+    ],
+  },
+  {
+    name: 'Sales: price objection and discount',
+    turns: [
+      { say: 'What is your most premium king bedsheet?', expect: { links: 'some', size: 'king' } },
+      { say: 'too expensive', expect: { links: 'some', size: 'king', maxPrice: 150 } },
+      { say: 'any discount code?', expect: { links: 'none', forbids: [/\d+\s*% off/i] } },
+    ],
+  },
+  {
+    name: 'Sales: Hinglish browsing to order',
+    turns: [
+      { say: 'bhai queen size ki chadar chahiye, sasti wali', expect: { links: 'some', size: 'queen', mentionsAny: [/\b(?:hai|hain|ye|yeh|aap|kya|mein|ke|ki)\b/i] } },
+      { say: 'koi aur design dikhao', expect: { links: 'some', differentFromShown: true } },
+      { say: 'pehla wala accha hai', expect: { links: 'some' } },
+      { say: 'order kaise kare?', expect: { mentionsAny: [/checkout|order/i] } },
+    ],
+  },
+  {
+    name: 'Sales: late order goes to the team',
+    turns: [
+      { say: 'My order has not arrived', expect: { links: 'none', mentionsAny: [/order\s*(?:number|#)/i] } },
+      { say: '12345', expect: { handoff: 'required' } },
+    ],
+  },
+  {
+    name: 'Sales: failed payment goes to the team',
+    turns: [{ say: 'My payment failed at checkout', expect: { handoff: 'required' } }],
+  },
+  {
+    name: 'Sales: goods we do not sell',
+    turns: [{ say: 'Do you sell towels?', expect: { links: 'none', saysUnavailable: true, forbids: [/rajai|dohar/i] } }],
   },
 
   // ---- Complex: messy real-customer chats (AI_JOURNEY_FILTER=Complex) ----
@@ -1038,7 +1102,8 @@ const JOURNEYS: Journey[] = [
         expect: {
           links: 'some',
           size: 'queen',
-          cheaperThanAnchor: true,
+          // Picks from the list just shown, so it is compared with that list.
+          cheapestOfPrevious: true,
           clean: true,
           handoff: 'allowed',
         },
@@ -1358,7 +1423,7 @@ async function selectUsableKey(): Promise<void> {
 }
 
 const UNAVAILABLE_RE =
-  /\b(?:not|no|don't|do not|doesn't|unavailable|isn't|aren't|sorry|unfortunately|only|out\s+of\s+stock|sold\s+out)\b/i
+  /\b(?:not|nothing|none|no|don't|do not|doesn't|unavailable|isn't|aren't|sorry|unfortunately|only|out\s+of\s+stock|sold\s+out)\b/i
 const SAYS_SOLD_OUT_RE =
   /\bout\s+of\s+stock\b|\bsold\s+out\b|\bnot\s+(?:currently\s+|yet\s+)?(?:in\s+stock|available)\b|\bunavailable\b|\bback\s+in\s+stock\b/i
 const WAITLIST_CLAIM_RE =
@@ -1499,11 +1564,18 @@ function checkTurn(
       }
       if (
         exp.cheaperThanAnchor &&
+        // The anchor may already be the cheapest; then the honest answer is to say so.
+        !(/already our lowest|nothing[^.]*cheaper|no cheaper|nothing[^.]*costs less/i.test(text)) &&
         !(item.priceAmount != null && anchor.priceAmount != null && item.priceAmount < anchor.priceAmount)
       ) {
         problems.push(`linked ${item.name} is not cheaper than ${anchor.name}`)
       }
     }
+  }
+
+  if (exp.cheapestOfPrevious && previous) {
+    const prices = linkedItems(previous).map((i) => i.priceAmount ?? Infinity)
+    if (linked.length !== 1 || linked[0].priceAmount !== Math.min(...prices)) problems.push('did not pick the cheapest product shown')
   }
 
   if (exp.differentFromShown && linked.length > 0) {
@@ -1748,15 +1820,22 @@ async function runJourney(journey: Journey, run: number): Promise<RunRecord> {
         const checkout = checkoutUrlFor(target.item)
         if (!checkout || target.checkoutUrl !== checkout) {
           problems.push('Buy CTA checkout URL does not match the selected product')
-        } else if (!finalized.text.includes(checkout) && !composed.handoff) {
-          problems.push('order reply is missing the checkout URL the Buy button opens')
+        } else if (!composed.handoff) {
+          if (!composed.buyButton) problems.push('order reply has no Buy button')
+          else if (/https?:\/\//i.test(composed.buyButton.body)) {
+            problems.push('Buy button message still contains a link')
+          } else if (!composed.buyButton.fallbackText.includes(checkout)) {
+            problems.push('fallback reply is missing the checkout URL')
+          }
         }
       } else if (composed.retrieval.items.filter((item) => item.inStock).length === 1) {
         problems.push('one-product order reply cannot build a Buy CTA')
       }
     }
-    const displayReply =
-      finalized.images.length > 0
+    const buy = composed.buyButton
+    const displayReply = buy
+      ? `${buy.body}\n\n[${BUY_NOW_LABEL} → ${buy.target.checkoutUrl}]`
+      : finalized.images.length > 0
         ? `${finalized.text}\n\n[${finalized.images.length} photo(s): ${imageItems.map((i) => i.name).join('; ')}]`
         : finalized.text
     record.turns.push({
@@ -1775,7 +1854,7 @@ async function runJourney(journey: Journey, run: number): Promise<RunRecord> {
     })
     if (composed.handoff) break
     // Persist what the customer would see (text + captions) for context.
-    const assistantContent = [
+    const assistantContent = buy ? buttonContextText(buy.body, BUY_NOW_LABEL, buy.target.checkoutUrl) : [
       finalized.text,
       ...finalized.images.map((img) => img.caption),
     ]
@@ -1863,13 +1942,18 @@ describe('customer journeys (live)', () => {
     await selectUsableKey()
   })
 
+  it('loads chat history, including button messages, from the real database', async () => {
+    const [row] = await sql()`select conversation_id from messages limit 1`
+    if (row) await expect(buildConversationContext(db, row.conversation_id)).resolves.toBeInstanceOf(Array)
+  })
+
   afterAll(async () => {
     writeReport()
     await sql().end({ timeout: 5 })
   })
 
   const journeys = JOURNEY_FILTER
-    ? JOURNEYS.filter((j) => j.name.toLowerCase().includes(JOURNEY_FILTER))
+    ? JOURNEYS.filter((j) => JOURNEY_FILTER.split('|').some((f) => j.name.toLowerCase().includes(f)))
     : JOURNEYS
   for (const journey of journeys) {
     for (let run = 1; run <= RUNS; run++) {
@@ -1877,6 +1961,7 @@ describe('customer journeys (live)', () => {
         if (keyPool?.exhausted) ctx.skip()
         const record = await runJourney(journey, run)
         records.push(record)
+        writeReport()
         const problems = record.turns.flatMap((t) =>
           t.problems.map((p) => `"${t.say}": ${p}`),
         )

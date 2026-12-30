@@ -9,17 +9,18 @@ import {
 } from './catalogue'
 import { COLOR_FAMILY_LABEL, NEAR_COLOR_FAMILIES } from './colors'
 import { patternFamiliesOf } from './patterns'
-import { planConversation, type PlannedQuery, type PlannedRelation } from './query-planner'
+import {
+  planConversation,
+  type PlannedOrder,
+  type PlannedQuery,
+  type PlannedRelation,
+} from './query-planner'
+import { CHEAPEST_PICK, PRICIEST_PICK, detailTopicOf, quantitiesBySize, quantityOf, type DetailTopic, type MaterialWish } from './shopper-language'
 
 const MAX_EXCERPTS = 5
 const MAX_COLOR_NAMES = 12
 
 export type MatchLevel = 'exact' | 'partial' | 'none'
-
-export interface CatalogueCustomer {
-  name: string | null
-  phone: string | null
-}
 
 export interface CatalogueSelection {
   items: CatalogueItem[]
@@ -30,8 +31,6 @@ export interface CatalogueSelection {
   match: MatchLevel
   /** First line for a deterministic product-list reply. */
   headline: string
-  /** Contact name and phone, when the caller loaded them for an order. */
-  customer?: CatalogueCustomer | null
   /**
    * Catalogue ids of the closest visual matches on a customer-photo turn
    * (tier 0). Finalize sends only these as photos when set.
@@ -39,18 +38,27 @@ export interface CatalogueSelection {
   photoMatchIds?: number[]
   /** Set when every matching product is sold out; the reply must say so. */
   soldOutNote?: string
+  /** The rows are products the customer is already looking at. */
+  focused?: boolean
+  /** A direct answer from the catalogue, used when the model cannot give one. */
+  answer?: string
+  /** Customer-facing sentence saying what is missing, kept above photos. */
+  notice?: string
 }
 
 export interface SelectOptions {
   /** Permalinks already sent in the latest assistant message. */
   citedPermalinks?: string[]
-  customer?: CatalogueCustomer | null
   /** Recent customer turns, used to rank a product-photo match. */
   customerTurns?: string[]
   /** Product links in the last bot reply; the anchor when a relation turn has no quote. */
   anchorUrls?: string[]
   /** Product links already shared earlier in this conversation (browse rotation). */
   shownUrls?: string[]
+  /** The bot reply before each of `customerTurns`, aligned with the plan's trail. */
+  repliesBefore?: string[]
+  /** The customer asked to be told when a sold-out product is back. */
+  notify?: boolean
 }
 
 export interface ProductRetrieval extends CatalogueSelection {
@@ -59,6 +67,20 @@ export interface ProductRetrieval extends CatalogueSelection {
   plan: PlannedQuery
   excerpts: string[]
   isKnownPermalink: (url: string) => boolean
+  /** What the whole store sells, for grounding and for checking the reply. */
+  store?: StoreFacts
+}
+
+export interface StoreFacts {
+  url: string
+  /** One line on what the store sells. */
+  summary: string
+  /** Every price in the catalogue. */
+  prices: number[]
+  /** Lowercased design names. */
+  designs: string[]
+  /** Product kinds the store does not sell ("rajai"). */
+  notSold: string[]
 }
 
 const SIZE_ORDER = ['single', 'king-single', 'double', 'queen', 'king', 'super-king', 'standard']
@@ -120,7 +142,9 @@ export function describeScope(
   )
   let out = bits.join(' ')
   if (use.color && plan.colors.length > 0) out += ` in ${colorPhrase(plan.colors)}`
-  if (use.price && plan.maxPrice != null) out += ` at or under ${money(plan.maxPrice)}`
+  if (use.price && plan.maxPrice != null) {
+    out += plan.minPrice != null ? ` between ${money(plan.minPrice)} and ${money(plan.maxPrice)}` : ` at or under ${money(plan.maxPrice)}`
+  }
   return out
 }
 
@@ -522,7 +546,7 @@ export function formatCatalogueExcerpt(item: CatalogueItem): string {
     item.included ? `Includes: ${item.included}` : null,
     item.size ? `Size: ${item.size}` : null,
     item.colorName ? `Colour: ${item.colorName}` : null,
-    item.material ? `Material: ${item.material}` : null,
+    item.material || materialLabel(item) ? `Material: ${item.material || materialLabel(item)}` : null,
     item.threadCount,
     item.priceLabel,
     item.inStock ? 'In stock' : 'Out of stock',
@@ -544,36 +568,35 @@ export function checkoutUrlFor(item: CatalogueItem): string | null {
 
 /**
  * Deterministic reply when the customer wants to buy and the model handed
- * off or left the checkout link out. No card details, no bare /checkout/.
+ * off or left the checkout link out. Name, address and payment are all
+ * entered on the checkout page. No card details, no bare /checkout/.
  */
-export function buildOrderReply(
-  items: CatalogueItem[],
-  customer?: CatalogueCustomer | null,
-): string {
-  const knownName = customer?.name?.trim() || null
-  const knownPhone = customer?.phone?.trim() || null
-  const details = knownName
-    ? `I have your name as ${knownName}${knownPhone ? ` and phone ${knownPhone}` : ''}. Please reply with your delivery address.`
-    : `Please reply with your full name and delivery address. ${
-        knownPhone
-          ? `We'll use ${knownPhone} unless you send a different number.`
-          : "We'll use this WhatsApp number unless you send a different one."
-      }`
-  const pay = "Payment is on the checkout page — please don't send card details here."
+export function buildOrderReply(items: CatalogueItem[], quantity?: number | null): string {
+  const pay = "Please don't send card details here."
   const chosen = items
     .slice(0, 3)
     .map((item) => ({ item, url: checkoutUrlFor(item) }))
     .filter((row): row is { item: CatalogueItem; url: string } => !!row.url)
 
   if (chosen.length === 0) {
-    return `Which product would you like to order? ${details} ${pay}`
+    return 'Which product would you like to order? Send me the design name or product link.'
   }
   if (chosen.length === 1) {
     const { item, url } = chosen[0]
-    return `You can check out the ${item.name} (${item.priceLabel}) here:\n${url}\n\n${details} ${pay}`
+    const qty = quantity && quantity > 1 ? `\n\n${quantityNote(quantity)}` : ''
+    return `Great choice! 😊 You can check out the ${item.name} (${item.priceLabel}) securely here:\n${url}${qty}\n\n${pay}`
   }
-  const lines = chosen.map(({ item, url }) => `• ${item.name} — ${item.priceLabel} — ${url}`)
-  return `Which one should I add to checkout?\n\n${lines.join('\n')}\n\n${details} ${pay}`
+  const lines = chosen.map(({ item, url }) => `• ${orderLine(item, url)}`)
+  return `Which one would you like? Each link opens checkout:\n\n${lines.join('\n')}\n\n${pay}`
+}
+
+export function quantityNote(quantity: number): string {
+  return `Checkout starts with 1, so please change the quantity to ${quantity} in your cart.`
+}
+
+/** "Name — Queen — $89.00 — link" */
+export function orderLine(item: CatalogueItem, url: string): string {
+  return [item.name, item.size, item.priceLabel, url].filter(Boolean).join(' — ')
 }
 
 interface FilterStep {
@@ -610,11 +633,20 @@ function runFilters(
   return { pool, facts, match }
 }
 
-const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>()]+/gi
+const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>()[\]]+/gi
 
 /** Case, dash and spacing folded, so a quoted name matches the catalogue name. */
 function normalizeName(text: string): string {
   return text.replace(/[\u2010-\u2014]/g, '-').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+/** The product a link points at: its product page or its checkout link. */
+function itemForUrl(items: CatalogueItem[], url: string): CatalogueItem | undefined {
+  const clean = url.replace(/[.,;:!?]+$/, '')
+  const checkoutId = clean.match(/[?&]add-to-cart=(\d+)/i)?.[1]
+  if (checkoutId) return items.find((item) => String(item.id) === checkoutId)
+  const key = normalizePermalink(clean)
+  return items.find((item) => normalizePermalink(item.permalink) === key)
 }
 
 /**
@@ -627,11 +659,11 @@ export function resolveAnchor(
   items: CatalogueItem[],
   anchorRef: string | null,
   anchorUrls: string[] = [],
+  sizes: string[] = [],
 ): CatalogueItem | null {
   if (anchorRef) {
     for (const url of anchorRef.match(URL_IN_TEXT_RE) ?? []) {
-      const key = normalizePermalink(url)
-      const hit = items.find((item) => normalizePermalink(item.permalink) === key)
+      const hit = itemForUrl(items, url)
       if (hit) return hit
     }
     const quoted = normalizeName(anchorRef)
@@ -641,12 +673,20 @@ export function resolveAnchor(
       if (name.length < 6 || !quoted.includes(name)) continue
       if (!best || name.length > normalizeName(best.name).length) best = item
     }
-    if (best) return best
+    if (best) {
+      // One name often covers several sizes; the one on screen is meant.
+      const name = normalizeName(best.name)
+      const twins = items.filter((i) => normalizeName(i.name) === name)
+      if (twins.length < 2) return best
+      const onScreen = new Set(anchorUrls.map(normalizePermalink))
+      const sized = twins.filter((i) => i.sizeSlug != null && sizes.includes(i.sizeSlug))
+      const pool = sized.length > 0 ? sized : twins
+      return pool.find((i) => onScreen.has(normalizePermalink(i.permalink))) ?? pool.find((i) => i.inStock) ?? pool[0]
+    }
   }
   const linked = new Map<string, CatalogueItem>()
   for (const url of anchorUrls) {
-    const key = normalizePermalink(url)
-    const hit = items.find((item) => normalizePermalink(item.permalink) === key)
+    const hit = itemForUrl(items, url)
     if (hit) linked.set(normalizePermalink(hit.permalink), hit)
   }
   return linked.size === 1 ? [...linked.values()][0] : null
@@ -712,7 +752,7 @@ function selectRelation(
   opts: SelectOptions,
 ): CatalogueSelection {
   const relation = plan.relation as PlannedRelation
-  const anchor = resolveAnchor(items, plan.anchorRef ?? null, opts.anchorUrls ?? [])
+  const anchor = resolveAnchor(items, plan.anchorRef ?? null, [...(opts.anchorUrls ?? []), ...(opts.shownUrls ?? [])], relation.kind === 'other_size' ? [] : plan.sizeSlugs)
   // "different products / patterns" with no single anchor: exclude every
   // design already shown and keep size/type from the plan.
   if (!anchor && relation.kind === 'other_design') {
@@ -734,7 +774,20 @@ function selectRelation(
         colorOk(i) &&
         (shownDesigns.size === 0 || !shownDesigns.has(normalizeName(i.design))),
     )
-    const pool = inStockFirst(core.length > 0 ? core : items.filter(typeOk))
+    let fresh = core
+    let relaxed = false
+    if (relation.keepColor || plan.patterns?.length || plan.material || plan.maxPrice != null || plan.pieces != null) {
+      const preferred = prefer(prefer(prefer(prefer(fresh,
+        (i) => plan.pieces == null || i.pieces === plan.pieces),
+        (i) => plan.maxPrice == null || (i.priceAmount != null && i.priceAmount <= plan.maxPrice)),
+        (i) => !plan.material || materialKind(i) === plan.material),
+        (i) => !plan.patterns?.length || hasPattern(i, plan.patterns))
+      relaxed = !!plan.patterns?.length && fresh.length > 0 && !fresh.some((i) => hasPattern(i, plan.patterns!))
+      fresh = preferred
+    }
+    if (plan.priceOrder) fresh = sortByPrice(fresh, plan.priceOrder === 'high')
+    const fallbackPool = prefer(prefer(items.filter(typeOk), sizeOk), (i) => !shownDesigns.has(normalizeName(i.design)))
+    const pool = inStockFirst(fresh.length > 0 ? fresh : fallbackPool)
     // One row per design so "different products" is not three colourways of one design.
     const picked = diversifyUnique(pool, MAX_EXCERPTS, (i) => normalizeName(i.design))
     const facts = [
@@ -747,11 +800,16 @@ function selectRelation(
         'Customer wants photos: include [[IMAGE:id]] for each recommended row that lists an Image URL (max 3). One short intro line only.',
       )
     }
+    const notice = relaxed
+      ? `Those were all our ${patternPhrase(plan.patterns!)} designs that fit. Here are some other styles:`
+      : undefined
+    if (notice) facts.push(`Every ${patternPhrase(plan.patterns!)} design that fits has been shown. Say so, then offer these other styles.`)
     return {
       items: picked,
       facts,
-      match: core.length > 0 ? 'exact' : 'partial',
-      headline: 'Here are some other designs:',
+      match: core.length > 0 && !relaxed ? 'exact' : 'partial',
+      headline: notice ?? 'Here are some other designs:',
+      ...(notice ? { notice } : {}),
     }
   }
   if (!anchor) {
@@ -844,7 +902,7 @@ function selectRelation(
       if (core.length > 0) return hit(core, wants, headline)
       // The anchor is the product they already have; offer the rest of the design.
       const closest = items.filter((i) => sameDesign(i) && typeOk(i) && !anchorIsSame(i))
-      const sizesOfDesign = sizesLine(closest) || 'no current sizes'
+      const sizesOfDesign = sizesLine(opts.repliesBefore ? items.filter((i) => sameDesign(i) && typeOk(i)) : closest) || 'no current sizes'
       return miss(
         closest,
         wants,
@@ -893,11 +951,23 @@ function selectRelation(
       const price = anchor.priceAmount
       const others = sharedBase.filter((i) => !anchorIsSame(i) && i.priceAmount != null)
       const core = others
-        .filter((i) => price != null && (i.priceAmount as number) < price)
+        .filter((i) => price != null && (i.priceAmount as number) < price && (!opts.repliesBefore || i.inStock))
         .sort((a, b) => (a.priceAmount as number) - (b.priceAmount as number))
       const wants = `They want something cheaper than ${anchor.name}, in ${scope}.`
       const headline = `Here are cheaper ${scope}, lowest price first:`
       if (core.length > 0) return hit(core, wants, headline)
+      if (opts.repliesBefore && price != null) {
+        const said = `${anchor.name} at ${money(price)} is already our lowest price in ${scope}.`
+        return {
+          items: [anchor],
+          facts: [...common, wants, `Nothing in ${scope} is cheaper than ${money(price)}. ${anchor.name} is already our lowest-priced option. Say so plainly and do not offer other products as cheaper.`],
+          match: 'partial',
+          headline: said,
+          notice: said,
+          answer: `${said}\n${anchor.permalink}`,
+          focused: true,
+        }
+      }
       const closest = [...others].sort((a, b) => (a.priceAmount as number) - (b.priceAmount as number))
       const lowest = closest[0]?.priceAmount
       return miss(
@@ -941,8 +1011,8 @@ function photoWantFact(plan: PlannedQuery): string[] {
   ]
 }
 
-/** Pure catalogue filter + facts for one plan. */
-export function selectFromCatalogue(
+/** Filter + facts for one plan, from the catalogue alone. */
+function selectBase(
   items: CatalogueItem[],
   plan: PlannedQuery,
   opts: SelectOptions = {},
@@ -1168,8 +1238,29 @@ export function selectFromCatalogue(
     return selectEachDesign(items, plan, [...facts, ...unsupportedFacts(plan), ...photoWantFact(plan)])
   }
 
-  const res = runFilters(items, [sizeStep, typeStep, designStep, piecesStep, colorStep, priceStep])
+  const materialStep: FilterStep = {
+    active: !!plan.material && plan.designs.length === 0,
+    hard: false,
+    test: (i) => materialKind(i) === plan.material,
+    miss: (pool) =>
+      `No ${MATERIAL_LABEL[plan.material!]} options in ${describeScope(plan, { price: false })}. Available: ${materialsLine(pool) || 'material not listed'}.`,
+  }
+  const patternStep: FilterStep = {
+    active: !!plan.patterns?.length && plan.designs.length === 0,
+    hard: false,
+    test: (i) => hasPattern(i, plan.patterns!),
+    miss: () =>
+      `We do not have ${patternPhrase(plan.patterns!)} designs in ${describeScope(plan)}. Say that plainly, then offer the closest options below.`,
+  }
+  const minStep: FilterStep = {
+    active: plan.minPrice != null,
+    hard: false,
+    test: (i) => i.priceAmount != null && i.priceAmount >= (plan.minPrice as number),
+    miss: () => `Nothing in that selection costs ${money(plan.minPrice as number)} or more; these cost less.`,
+  }
+  const res = runFilters(items, [sizeStep, typeStep, designStep, piecesStep, colorStep, materialStep, priceStep, patternStep, minStep])
   let pool = inStockFirst(res.pool)
+  if (plan.priceOrder) pool = sortByPrice(pool, plan.priceOrder === 'high')
   if (plan.maxPrice != null) {
     pool = [...pool].sort(
       (a, b) =>
@@ -1182,7 +1273,7 @@ export function selectFromCatalogue(
   const scope = describeScope(plan)
   facts.push(...unsupportedFacts(plan), ...photoWantFact(plan))
   if (plan.intent === 'order') {
-    return orderSelection(items, pool, res.match, facts, opts)
+    return orderSelection(items, pool, res.match, facts, opts, plan)
   }
   if (!photoText && pool.length > 0 && !pool.some((i) => i.inStock)) {
     return soldOutSelection(items, pool, plan, scope, [...facts, ...res.facts])
@@ -1190,6 +1281,15 @@ export function selectFromCatalogue(
   if (res.match === 'exact') {
     facts.push(`Matching products: ${res.pool.length} ${scope}.`)
   }
+  const notice = missNotice(res.facts, pool, plan)
+  facts.push(...rangeFacts(pool))
+  if (plan.measured && plan.sizeSlugs[0]) {
+    facts.push(`Those mattress measurements are a standard Australian ${sizeLabel(plan.sizeSlugs[0])} size. Tell the customer that first.`)
+  }
+  if (plan.priceOrder === 'low') facts.push('The customer wants the cheapest options. These rows are the lowest-priced matches, cheapest first.')
+  if (plan.priceOrder === 'high') facts.push('The customer wants the top of the range. These rows are the highest-priced matches, highest first. Describe them by price, material and contents only.')
+  if (plan.sizeSlugs.length > 1) facts.push(`The customer needs more than one size (${plan.sizeSlugs.map(sizeLabel).join(' and ')}). Show at least one product in each size, on its own line with the size.`)
+  if (plan.patterns?.length && res.match === 'exact') facts.push(`These rows have ${patternPhrase(plan.patterns)} designs.`)
   if (
     plan.types.length === 1 &&
     plan.types[0] === 'quilt_cover' &&
@@ -1200,14 +1300,31 @@ export function selectFromCatalogue(
       'These rows are quilt cover sets only. Do not send a bedsheet set. A 7-piece bedsheet set also includes a quilt cover, but mention that only if the customer asks for a full set.',
     )
   }
+  const broad = plan.maxPrice == null && !plan.priceOrder && plan.designs.length === 0
+  const picked = photoText
+    ? pool.slice(0, MAX_EXCERPTS)
+    : broad
+      ? spread(pool, plan)
+      : plan.priceOrder && plan.designs.length === 0
+        ? diversify(pool, MAX_EXCERPTS, (i) => i.design)
+        : diversify(pool, MAX_EXCERPTS)
   return {
-    items: photoText ? pool.slice(0, MAX_EXCERPTS) : diversify(pool, MAX_EXCERPTS),
+    items: picked,
     facts: [...facts, ...res.facts],
     match: res.match,
     headline:
       res.match === 'none'
         ? `We don't have an exact match for ${scope}, but here are the closest options:`
-        : `Here are some ${scope} from our store:`,
+        : notice
+          ? `${notice} Here are the closest options:`
+          : plan.priceOrder === 'low'
+            ? `Here are our lowest-priced ${scope}:`
+            : plan.priceOrder === 'high'
+              ? `Here are our top-of-range ${scope}:`
+              : picked.length === 1 && plan.designs.length > 0
+                ? `Here is ${picked[0].name}:`
+                : `Here are some ${scope} from our store:`,
+    ...(notice ? { notice } : {}),
   }
 }
 
@@ -1328,45 +1445,193 @@ function selectEachDesign(
 
 const ORDER_LINKS = 3
 
+/** Lowercase words only, so "5-Piece Set – Sky Blossom" matches "5 piece set sky blossom". */
+function nameWords(text: string): string {
+  return ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `
+}
+
+function mentions(text: string, phrase: string | null): boolean {
+  if (!phrase) return false
+  const words = nameWords(phrase)
+  return words.trim().length > 0 && nameWords(text).includes(words)
+}
+
+function linkedIn(all: CatalogueItem[], urls: readonly string[]): CatalogueItem[] {
+  const out = new Map<number, CatalogueItem>()
+  for (const url of urls) {
+    const hit = itemForUrl(all, url)
+    if (hit) out.set(hit.id, hit)
+  }
+  return [...out.values()]
+}
+
+/** Keep the subset that passes, unless that would leave nothing. */
+function prefer(pool: CatalogueItem[], test: (item: CatalogueItem) => boolean): CatalogueItem[] {
+  const next = pool.filter(test)
+  return next.length > 0 ? next : pool
+}
+
+function namedColorways(pool: CatalogueItem[], text: string): CatalogueItem[] {
+  return prefer(pool, (item) => mentions(text, item.colorName))
+}
+
+function sizeFits(item: CatalogueItem, sizes: string[]): boolean {
+  return sizes.length === 0 || item.type === 'comforter' || (!!item.sizeSlug && sizes.includes(item.sizeSlug))
+}
+
+/** The one product a swipe-reply quotes, or null when the quote names several. */
+function quotedItem(all: CatalogueItem[], quote: string): CatalogueItem | null {
+  const linked = linkedIn(all, quote.match(URL_IN_TEXT_RE) ?? [])
+  if (linked.length === 1) return linked[0]
+  const named = all.filter((item) => item.name.length >= 6 && mentions(quote, item.name))
+  if (named.length === 0) return null
+  // Two sizes can share a name; the quoted size or price tells them apart.
+  const narrowed = prefer(
+    prefer(named, (item) => mentions(quote, item.size)),
+    (item) => quote.includes(item.priceLabel.replace(/\s*AUD$/i, '')),
+  )
+  return narrowed.length === 1 ? narrowed[0] : null
+}
+
+/**
+ * The product the latest message points at itself: a pasted link, a
+ * swipe-reply, or a design name. It outranks anything shown earlier.
+ * Null when the message names nothing specific.
+ */
+function explicitOrderChoice(
+  all: CatalogueItem[],
+  order: Omit<PlannedOrder, 'earlier'>,
+  plan: PlannedQuery,
+  cited: CatalogueItem[],
+): { pool: CatalogueItem[]; facts: string[] } | null {
+  const pasted = linkedIn(all, order.text.match(URL_IN_TEXT_RE) ?? [])
+  if (pasted.length > 0) return { pool: pasted, facts: [] }
+
+  const quoted = order.quote ? quotedItem(all, order.quote) : null
+  const otherDesign = quoted && order.designs.some((d) => d !== quoted.design && mentions(order.text, d))
+  if (quoted && !otherDesign) {
+    if (sizeFits(quoted, order.sizeSlugs)) return { pool: [quoted], facts: [] }
+    const resized = all.filter(
+      (i) => i.design === quoted.design && i.colorName === quoted.colorName && sizeFits(i, order.sizeSlugs),
+    )
+    if (resized.length > 0) return { pool: resized, facts: [] }
+    return {
+      pool: [],
+      facts: [`${quoted.name} is not available in ${joinOr(order.sizeSlugs.map(sizeLabel))}.`],
+    }
+  }
+  if (order.designs.length === 0) return null
+
+  const facts: string[] = []
+  const pool: CatalogueItem[] = []
+  const citedIds = new Set(cited.map((i) => i.id))
+  for (const design of order.designs) {
+    const family = all.filter((i) => i.design === design)
+    if (family.length === 0) continue
+    let pick = namedColorways(family, order.text)
+    const colorNamed = family.some((i) => mentions(order.text, i.colorName))
+    if (order.sizeSlugs.length > 0) {
+      const sized = pick.filter((i) => sizeFits(i, order.sizeSlugs))
+      if (sized.length === 0) {
+        facts.push(
+          `${design} is not available in ${joinOr(order.sizeSlugs.map(sizeLabel))}. Available in: ${sizesLine(pick)}.`,
+        )
+        continue
+      }
+      pick = sized
+    }
+    if (order.pieces != null) pick = prefer(pick, (i) => i.pieces === order.pieces)
+    if (order.types.length > 0) {
+      pick = prefer(pick, (i) =>
+        matchesRequestedTypes(i, { types: order.types, pieces: order.pieces, photo: null }),
+      )
+    }
+    if (!colorNamed && order.colors.length > 0) {
+      pick = prefer(pick, (i) => i.colorFamilies.some((f) => order.colors.includes(f)))
+    }
+    // Earlier filters only narrow a choice that is still open.
+    pick = prefer(pick, (i) => citedIds.has(i.id))
+    pick = prefer(pick, (i) => sizeFits(i, plan.sizeSlugs))
+    if (!colorNamed && order.colors.length === 0 && plan.colors.length > 0) {
+      pick = prefer(pick, (i) => i.colorFamilies.some((f) => plan.colors.includes(f)))
+    }
+    pool.push(...inStockFirst(pick))
+  }
+  return { pool, facts }
+}
+
 function orderSelection(
   all: CatalogueItem[],
   filtered: CatalogueItem[],
   match: MatchLevel,
   priorFacts: string[],
   opts: SelectOptions,
+  plan: PlannedQuery,
 ): CatalogueSelection {
-  const cited = new Set((opts.citedPermalinks ?? []).map((url) => normalizePermalink(url)))
+  const focus = opts.repliesBefore ? focusOf(all, plan, opts) : null
+  let cited = linkedIn(all, [...(opts.citedPermalinks ?? []), ...(opts.anchorUrls ?? [])])
+  if (focus?.chosen) cited = [focus.chosen]
+  else if (cited.length === 0 && focus) cited = focus.shown
+  const citedIds = new Set(cited.map((i) => i.id))
+  const order = plan.order ?? null
+  let explicit = order ? explicitOrderChoice(all, order, plan, cited) : null
+  if (!explicit && focus?.chosen && order) {
+    const chosen = focus.chosen
+    const fits =
+      sizeFits(chosen, order.sizeSlugs) &&
+      (order.colors.length === 0 || chosen.colorFamilies.some((c) => order.colors.includes(c))) &&
+      (order.pieces == null || chosen.pieces === order.pieces) &&
+      (order.types.length === 0 || order.types.includes(chosen.type as never))
+    if (fits) explicit = { pool: [chosen], facts: [] }
+  }
+  if (!explicit && order?.earlier) {
+    // A design named a few messages ago. If the bot has since shown only
+    // other designs (alternatives), "this" means one of those.
+    const movedOn = cited.length > 0 && !cited.some((i) => plan.designs.includes(i.design))
+    if (!movedOn) explicit = explicitOrderChoice(all, order.earlier, plan, cited)
+  }
   let pool = filtered
   let citedHit = false
-  if (cited.size > 0) {
-    const inFiltered = filtered.filter((item) => cited.has(normalizePermalink(item.permalink)))
-    const anywhere = all.filter((item) => cited.has(normalizePermalink(item.permalink)))
-    if (inFiltered.length > 0) {
-      pool = inFiltered
-      citedHit = true
-    } else if (anywhere.length > 0) {
-      pool = inStockFirst(anywhere)
-      citedHit = true
+  let facts = ['The customer wants to place an order.', ...priorFacts]
+  if (explicit) {
+    pool = explicit.pool
+    citedHit = pool.length > 0
+    facts = ['The customer wants to place an order.', ...explicit.facts]
+  } else {
+    const statesFilter =
+      !!order &&
+      (order.sizeSlugs.length > 0 ||
+        order.colors.length > 0 ||
+        order.types.length > 0 ||
+        order.pieces != null)
+    if (cited.length > 0) {
+      const inFiltered = filtered.filter((item) => citedIds.has(item.id))
+      if (inFiltered.length > 0) {
+        pool = inFiltered
+        citedHit = true
+      } else if (!statesFilter) {
+        pool = inStockFirst(cited)
+        citedHit = true
+      } else if (match === 'none') {
+        pool = []
+      }
     } else if (match === 'none') {
       pool = []
+    } else if (opts.repliesBefore && !statesFilter && plan.designs.length === 0 && !plan.photo) {
+      // Nothing has been shown yet, so any checkout link would be a guess.
+      pool = []
     }
-  } else if (match === 'none') {
+  }
+  if (pool.length > 0 && !pool.some((i) => i.inStock)) {
+    facts.push(`${pool[0].name} is out of stock right now. Say so plainly.`)
     pool = []
+    citedHit = false
+  } else {
+    pool = pool.filter((i) => i.inStock)
   }
-  const chosen = pool.slice(0, ORDER_LINKS)
-  const facts = ['The customer wants to place an order.', ...priorFacts]
-  const name = opts.customer?.name?.trim()
-  const phone = opts.customer?.phone?.trim()
-  if (name) {
-    facts.push(
-      `Customer name on file: ${name}. Confirm it and only ask for the delivery address.`,
-    )
-  }
-  if (phone) {
-    facts.push(
-      `Customer phone on file: ${phone}. Use this unless they send a different number.`,
-    )
-  }
+  const chosen = (new Set(pool.map((i) => i.design)).size > 1 && explicit ? diversify(pool, ORDER_LINKS, (i) => i.design) : pool).slice(0, ORDER_LINKS)
+  const checkoutOnly =
+    'The customer enters their name, delivery address and payment on the checkout page, so do not ask for them here. Do not ask for card details.'
   if (chosen.length === 0) {
     facts.push(
       'No product is selected yet. Ask which product they want. Do not invent a checkout link. Do not hand off.',
@@ -1374,18 +1639,21 @@ function orderSelection(
   } else if (chosen.length === 1) {
     const item = chosen[0]
     const url = checkoutUrlFor(item)
+    if (plan.quantity && item.priceAmount != null) {
+      facts.push(`The customer wants ${plan.quantity} of this item. Checkout starts with 1, so tell them to change the quantity to ${plan.quantity} in the cart. The total before shipping is ${money(Math.round(item.priceAmount * plan.quantity * 100) / 100)}.`)
+    }
     facts.push(
       url
-        ? `Order this product: ${item.name} (${item.priceLabel}). Checkout link, with the item already added: ${url}. Do not hand off. Confirm the name, price, and this exact URL. Ask for their full name and delivery address. This WhatsApp number is the contact number unless they send another. Tell them to pay on the checkout page and not to send card details here.`
+        ? `Order this product: ${item.name} (${item.priceLabel}). Checkout link, with the item already added: ${url}. Do not hand off. Confirm the name, price, and this exact URL. ${checkoutOnly}`
         : `Order this product: ${item.name} (${item.priceLabel}). Do not hand off. Ask which product they want if this link cannot be built.`,
     )
   } else {
     facts.push(
-      'More than one product still fits. Ask which one they want and include each checkout link below. Do not hand off. Ask for their full name and delivery address. Do not ask for card details.',
+      `More than one product still fits. Ask which one they want and list each with its size, price and checkout link below. Do not hand off. ${checkoutOnly}`,
     )
     for (const item of chosen) {
       const url = checkoutUrlFor(item)
-      if (url) facts.push(`${item.name} — ${item.priceLabel} — ${url}`)
+      if (url) facts.push(orderLine(item, url))
     }
   }
   return {
@@ -1398,8 +1666,499 @@ function orderSelection(
         : chosen.length > 1
           ? 'Which product should I add to checkout?'
           : 'Which product would you like to order?',
-    customer: opts.customer ?? null,
   }
+}
+
+const MATERIAL_LABEL: Record<MaterialWish, string> = { cotton: '100% cotton', cotton_feel: 'cotton-feel' }
+
+function materialKind(item: CatalogueItem): MaterialWish | null {
+  const text = `${item.material ?? ''} ${item.threadCount ?? ''}`
+  if (/cotton[\s-]?feel|microfib/i.test(text)) return 'cotton_feel'
+  if (/cotton/i.test(text)) return 'cotton'
+  if (!text.trim() && item.blurb) {
+    if (/cotton[\s-]?feel|microfib/i.test(item.blurb)) return 'cotton_feel'
+    if (/100\s*%\s*(?:pure\s+)?cotton|pure cotton/i.test(item.blurb)) return 'cotton'
+  }
+  return null
+}
+
+function materialLabel(item: CatalogueItem): string | null {
+  if (item.material) return item.material
+  const kind = materialKind(item)
+  return kind === 'cotton' ? '100% Cotton' : kind === 'cotton_feel' ? 'Cotton Feel' : null
+}
+
+function materialsLine(items: CatalogueItem[]): string {
+  return [...new Set(items.map(materialLabel).filter(Boolean))].join(', ')
+}
+
+function hasPattern(item: CatalogueItem, wanted: string[]): boolean {
+  return itemPatterns(item).some((p) => wanted.includes(p))
+}
+
+function patternPhrase(patterns: string[]): string {
+  return joinOr(patterns.map((p) => (p === 'ornamental' ? 'traditional' : p)))
+}
+
+function sortByPrice(items: CatalogueItem[], highFirst: boolean): CatalogueItem[] {
+  const price = (i: CatalogueItem) => i.priceAmount ?? (highFirst ? -Infinity : Infinity)
+  return [...items].sort(
+    (a, b) => Number(b.inStock) - Number(a.inStock) || (highFirst ? price(b) - price(a) : price(a) - price(b)),
+  )
+}
+
+function priceSpan(items: CatalogueItem[]): [number, number] | null {
+  const prices = items.map((i) => i.priceAmount).filter((p): p is number => p != null)
+  return prices.length > 0 ? [Math.min(...prices), Math.max(...prices)] : null
+}
+
+function spanText([low, high]: [number, number]): string {
+  return low === high ? money(low) : `${money(low)} to ${money(high)}`
+}
+
+function groupLabel(item: CatalogueItem): string {
+  if (item.type === 'comforter') return 'comforter'
+  const kind = item.type === 'quilt_cover' ? 'quilt cover set' : item.type === 'sheet_set' ? 'bedsheet set' : 'product'
+  return item.pieces ? `${item.pieces}-piece ${kind}` : kind
+}
+
+/** Price, contents and material of each kind of set in the whole selection. */
+function rangeFacts(pool: CatalogueItem[]): string[] {
+  const stocked = prefer(pool, (i) => i.inStock)
+  const span = priceSpan(stocked)
+  if (!span || stocked.length < 2) return []
+  const groups = new Map<string, CatalogueItem[]>()
+  for (const item of stocked) {
+    const key = groupLabel(item)
+    groups.set(key, [...(groups.get(key) ?? []), item])
+  }
+  const facts = [`Prices across all in-stock matches: ${spanText(span)}.`]
+  const rows = [...groups.entries()]
+    .map(([label, list]) => ({ label, list, span: priceSpan(list) }))
+    .filter((g): g is { label: string; list: CatalogueItem[]; span: [number, number] } => g.span != null)
+    .sort((a, b) => a.span[0] - b.span[0])
+    .slice(0, 6)
+  for (const g of rows) {
+    const included = g.list.find((i) => i.included)?.included
+    const materials = materialsLine(g.list)
+    facts.push(
+      `- ${g.label}: ${spanText(g.span)}${included ? `; includes ${included}` : ''}${materials ? `; ${materials}` : ''}.`,
+    )
+  }
+  return facts
+}
+
+/** A customer-facing sentence for a budget or set size that nothing meets. */
+function missNotice(facts: string[], pool: CatalogueItem[], plan: PlannedQuery): string | undefined {
+  const text = facts.join('\n')
+  if (/is at or under/.test(text) && plan.maxPrice != null) {
+    const span = priceSpan(prefer(pool, (i) => i.inStock))
+    return `Sorry, we don't have ${describeScope(plan, { price: false })} at ${money(plan.maxPrice)} or less.${span ? ` They start at ${money(span[0])}.` : ''}`
+  }
+  if (/^No \d+-piece sets/m.test(text) && plan.pieces != null) {
+    return `Sorry, we don't have ${plan.pieces}-piece sets in that selection.`
+  }
+  if (/We do not have .* designs in/.test(text) && plan.patterns?.length) {
+    return `Sorry, we don't have ${patternPhrase(plan.patterns)} designs in that selection.`
+  }
+  if (/^No .* options in/m.test(text) && plan.material) {
+    return `Sorry, we don't have ${MATERIAL_LABEL[plan.material]} options in that selection.`
+  }
+  return undefined
+}
+
+/**
+ * A broad search shows one product from each price point and design, and
+ * from each size asked for, so the first three rows are not one set type.
+ */
+function spread(pool: CatalogueItem[], plan: PlannedQuery): CatalogueItem[] {
+  const inStock = pool.filter((i) => i.inStock)
+  if (inStock.length <= 3) return diversify(pool, MAX_EXCERPTS)
+  const stocked = prefer(inStock, (i) => i.sizeSlug != null)
+  const rest = pool.filter((i) => !i.inStock)
+  const keyOf = (i: CatalogueItem) => (plan.sizeSlugs.length > 1 ? (i.sizeSlug ?? '') : groupLabel(i))
+  const groups = new Map<string, CatalogueItem[]>()
+  for (const item of sortByPrice(stocked, false)) {
+    const key = keyOf(item)
+    groups.set(key, [...(groups.get(key) ?? []), item])
+  }
+  const lists = [...groups.values()]
+  const out: CatalogueItem[] = []
+  const designs = new Set<string>()
+  for (let round = 0; out.length < MAX_EXCERPTS && round < MAX_EXCERPTS; round++) {
+    for (const list of lists) {
+      if (out.length >= MAX_EXCERPTS) break
+      const next = list.find((i) => !designs.has(normalizeName(i.design)))
+      if (!next) continue
+      designs.add(normalizeName(next.design))
+      out.push(next)
+    }
+  }
+  if (out.length < MAX_EXCERPTS) {
+    out.push(...diversify(stocked.filter((i) => !out.includes(i)), MAX_EXCERPTS - out.length))
+  }
+  return [...out, ...rest].slice(0, MAX_EXCERPTS)
+}
+
+function itemsIn(all: CatalogueItem[], text: string | undefined): CatalogueItem[] {
+  return text ? linkedIn(all, text.match(URL_IN_TEXT_RE) ?? []) : []
+}
+
+/**
+ * What the customer is looking at: the products in the newest bot reply
+ * that showed any, and the one they picked ("the second one", a pasted link).
+ */
+function focusOf(
+  all: CatalogueItem[],
+  plan: PlannedQuery,
+  opts: SelectOptions,
+): { chosen: CatalogueItem | null; shown: CatalogueItem[] } {
+  const trail = plan.trail ?? []
+  const replies = opts.repliesBefore ?? []
+  if (trail.length === 0 || replies.length !== trail.length) {
+    return { chosen: null, shown: linkedIn(all, opts.anchorUrls ?? []) }
+  }
+  const lists = replies.map((r) => itemsIn(all, r))
+  let chosen: CatalogueItem | null = null
+  let shown: CatalogueItem[] = []
+  trail.forEach((step, i) => {
+    if (lists[i].length > 0) shown = lists[i]
+    if (step.movesOn) chosen = null
+    if (step.link) {
+      const hit = itemForUrl(all, step.link)
+      if (hit) chosen = hit
+    }
+    if (step.pick != null) {
+      // "make it the last one" refers to the last list with several products.
+      let list = shown
+      for (let j = i; j >= 0; j--) {
+        if (lists[j].length > 1) {
+          list = lists[j]
+          break
+        }
+      }
+      const hit =
+        step.pick === CHEAPEST_PICK || step.pick === PRICIEST_PICK
+          ? sortByPrice(list.filter((x) => x.priceAmount != null), step.pick === PRICIEST_PICK)[0]
+          : step.pick < 0
+            ? list[list.length - 1]
+            : list[step.pick]
+      if (hit) chosen = hit
+    }
+  })
+  return { chosen, shown }
+}
+
+const DETAIL_RULE: Record<DetailTopic, string> = {
+  contents: 'They ask what is included. Answer only from the Includes field.',
+  material: 'They ask about the fabric. Answer only from the Material and thread count fields. Cotton Feel is not 100% cotton.',
+  care: 'They ask about washing or care. Answer only from care instructions given here or in the knowledge base.',
+  fit: 'They ask about fit or measurements. Answer only from measurements given here or in the knowledge base.',
+  comfort: 'They ask how it feels. Use only what the store description says. Make no health or allergy claims.',
+  general: 'They ask for more about it. Answer briefly from these rows.',
+}
+
+const UNKNOWN_DETAIL = 'If that detail is not given, say you cannot confirm it and that our team can check if they ask to speak to someone. Never guess.'
+
+function specFacts(items: CatalogueItem[], topic: DetailTopic | null | undefined): string[] {
+  const facts: string[] = []
+  const seen = new Set<string>()
+  for (const item of items.slice(0, 3)) {
+    if (topic === 'care' || topic === 'fit') {
+      const spec = item.specs?.[topic]
+      if (spec && !seen.has(spec)) {
+        seen.add(spec)
+        facts.push(`${item.name} ${topic === 'care' ? 'care' : 'measurements'}: ${spec}`)
+      }
+    } else if (item.blurb && !seen.has(item.design)) {
+      seen.add(item.design)
+      facts.push(`Store description of ${item.name}: ${item.blurb.slice(0, items.length === 1 ? 900 : 450)}`)
+    }
+  }
+  if ((topic === 'care' || topic === 'fit') && facts.length === 0) {
+    facts.push(
+      `The product listing gives no ${topic === 'care' ? 'washing or care instructions' : 'measurements or mattress depth'}.`,
+    )
+  }
+  return facts
+}
+
+function detailAnswer(item: CatalogueItem, topic: DetailTopic | null | undefined): string {
+  const head = `${item.name}${item.size ? ` (${item.size})` : ''}`
+  if (topic === 'contents' && item.included) return `${head} includes ${item.included}.`
+  if (topic === 'material' && (item.threadCount || materialLabel(item))) {
+    return `${head} is ${item.threadCount || materialLabel(item)}.`
+  }
+  if (topic === 'care' || topic === 'fit') {
+    return item.specs?.[topic]
+      ? `${head}: ${item.specs[topic]}`
+      : `I can't confirm the ${topic === 'care' ? 'care instructions' : 'exact measurements'} for ${head} here. Ask to speak to our team and they can check for you.`
+  }
+  if (topic === 'comfort') return `I can't confirm that detail for ${head} here. Ask to speak to our team and they can check for you.`
+  const bits = [item.threadCount || materialLabel(item), item.included ? `includes ${item.included}` : null, item.priceLabel]
+  return `${head}: ${bits.filter(Boolean).join(', ')}. ${item.inStock ? 'It is in stock.' : 'It is out of stock right now.'}`
+}
+
+function focusSelection(
+  all: CatalogueItem[],
+  rows: CatalogueItem[],
+  plan: PlannedQuery,
+  chosen: boolean,
+): CatalogueSelection {
+  const items = rows.slice(0, MAX_EXCERPTS)
+  const one = items.length === 1 ? items[0] : null
+  const facts = [
+    one
+      ? `The customer is asking about ${one.name}${one.size ? ` in ${one.size}` : ''}. Answer about this product only.`
+      : 'The customer is asking about the products already shown below. Answer about these only.',
+  ]
+  if (plan.pick != null && chosen) facts.push('They just picked this one from the list. Confirm it warmly with its name, size and price.')
+  if (plan.detail) facts.push(DETAIL_RULE[plan.detail], ...specFacts(items, plan.detail), UNKNOWN_DETAIL)
+  if (plan.recommend) facts.push(RECOMMEND_RULE, ...specFacts(items, 'comfort'))
+  if (one) {
+    const family = all.filter((i) => designColorKey(i) === designColorKey(one) && i.type === one.type && i.inStock)
+    if (family.length > 1) facts.push(`This design is also in stock in: ${summarizeGroup(one, family)}.`)
+  }
+  const answer = items.slice(0, 3).map((i) => detailAnswer(i, plan.detail)).join('\n')
+  return {
+    items,
+    facts: [...facts, ...photoWantFact(plan)],
+    match: 'exact',
+    headline: one ? `Here is ${one.name}:` : 'Here are the ones I showed you:',
+    focused: true,
+    answer,
+  }
+}
+
+const RECOMMEND_RULE =
+  'The customer wants a recommendation. Pick one product from these rows and give one or two reasons taken only from its material, thread count, contents, price or store description. Do not invent benefits.'
+
+/** The sum of what the customer is looking at, before shipping. */
+function totalSelection(seen: CatalogueItem[], turns: string[], chosen: boolean): CatalogueSelection | null {
+  const priced = seen.filter((i) => i.priceAmount != null)
+  if (priced.length === 0) return null
+  const said = [...turns].reverse()
+  const bySize = said.map(quantitiesBySize).find((q) => Object.keys(q).length > 0) ?? {}
+  const latest = said[0] ?? ''
+  const units = quantityOf(latest) ?? said.map(quantityOf).find((q) => q != null) ?? 1
+  const sizes = new Set(priced.map((i) => i.sizeSlug))
+  const perSize = sizes.size > 1 && sizes.size === priced.length
+  const together = perSize || /\b(?:both|all|these|those|them|together)\b/i.test(latest)
+  const base = { items: priced, match: 'exact' as const, headline: '', focused: true }
+  if (!chosen && priced.length > 1 && !together) {
+    const answer = `Which one would you like? ${priced.slice(0, 3).map((i) => `${i.name}: ${money(Math.round(i.priceAmount! * units * 100) / 100)}`).join('; ')} (before shipping).`
+    return { ...base, facts: [`The customer asks for a total but has not chosen one product. These rows are alternatives, so do not add them up. Quantity: ${units}. Ask which one they want.`], answer }
+  }
+  const lines = priced.map((i) => {
+    const n = (i.sizeSlug && bySize[i.sizeSlug]) || (priced.length === 1 ? units : 1)
+    return { n, i, sum: Math.round(i.priceAmount! * n * 100) / 100 }
+  })
+  const total = money(Math.round(lines.reduce((a, l) => a + l.sum, 0) * 100) / 100)
+  const rows = lines.map((l) => `${l.n} × ${l.i.name}${l.i.size ? ` (${l.i.size})` : ''}: ${money(l.sum)}`)
+  return {
+    ...base,
+    facts: [`The customer asks for the total. Itemise it:\n${rows.join('\n')}\nTotal before shipping: ${total}. Say that shipping is added at checkout.`],
+    answer: `${rows.join('\n')}\nTotal before shipping: ${total}.`,
+  }
+}
+
+/** "too expensive" / "anything cheaper?" after seeing some products. */
+function cheaperSelection(all: CatalogueItem[], plan: PlannedQuery, seen: CatalogueItem[]): CatalogueSelection | null {
+  const span = priceSpan(seen)
+  if (!span) return null
+  const ceiling = span[0]
+  const sizes = plan.sizeSlugs.length > 0 ? plan.sizeSlugs : [...new Set(seen.map((i) => i.sizeSlug).filter((s): s is string => !!s))]
+  const types: ProductType[] = plan.types.length > 0 ? plan.types : [...new Set(seen.map((i) => i.type))]
+  const base = all.filter((i) => i.inStock && i.priceAmount != null && (sizes.length === 0 || (i.sizeSlug != null && sizes.includes(i.sizeSlug))))
+  // A cent less is not cheaper.
+  const below = base.filter((i) => (i.priceAmount as number) <= ceiling * 0.95)
+  const sameType = below.filter((i) => types.includes(i.type))
+  const scope = describeScope({ ...plan, sizeSlugs: sizes.filter((s) => s !== 'standard'), designs: [], colors: [], maxPrice: null })
+  if (below.length === 0) {
+    const lowest = seen.find((i) => i.priceAmount === ceiling)!
+    return {
+      items: [lowest],
+      facts: [`Nothing in ${scope} costs less than ${money(ceiling)}. ${lowest.name} is already our lowest-priced option. Acknowledge their concern kindly and say so. Do not offer a discount.`],
+      match: 'partial',
+      headline: `${lowest.name} at ${money(ceiling)} is already our lowest price in ${scope}.`,
+      notice: `${lowest.name} at ${money(ceiling)} is already our lowest price in ${scope}.`,
+      answer: `${lowest.name} at ${money(ceiling)} is already our lowest price in ${scope}.`,
+      focused: true,
+    }
+  }
+  let pool = sameType.length > 0 ? sameType : below
+  if (plan.colors.length > 0) pool = prefer(pool, (i) => i.colorFamilies.some((f) => plan.colors.includes(f)))
+  if (plan.material) pool = prefer(pool, (i) => materialKind(i) === plan.material)
+  const items = diversify(sortByPrice(pool, false), MAX_EXCERPTS, (i) => i.design)
+  return {
+    items,
+    facts: [
+      `The customer finds ${money(ceiling)} too expensive. Acknowledge that briefly and show these cheaper options. Do not offer a discount.`,
+      ...(sameType.length === 0 ? [`Nothing cheaper exists in the same product type; these are other types in the same size. Say so.`] : []),
+    ],
+    match: sameType.length > 0 ? 'exact' : 'partial',
+    headline: `I understand. Here are some lower-priced ${scope}:`,
+  }
+}
+
+/** Pure catalogue filter + facts for one plan. */
+export function selectFromCatalogue(
+  items: CatalogueItem[],
+  plan: PlannedQuery,
+  opts: SelectOptions = {},
+): CatalogueSelection {
+  if (items.length === 0 || plan.unsupportedProduct) return selectBase(items, plan, opts)
+
+  if (plan.otherGoods) {
+    const stem = plan.otherGoods.replace(/(?:es|s)$/, '')
+    const sold = items.filter((i) => i.name.toLowerCase().includes(stem))
+    if (sold.length > 0) {
+      return {
+        items: diversify(inStockFirst(sold), MAX_EXCERPTS),
+        facts: [`Matching products: ${sold.length} ${plan.otherGoods}.`],
+        match: 'exact',
+        headline: `Here are our ${plan.otherGoods}:`,
+      }
+    }
+    const range = joinOr([...new Set(items.map((i) => TYPE_LABEL[i.type]))].filter((t) => t !== TYPE_LABEL.other)).replace(/ or ([^,]*)$/, ' and $1')
+    const answer = `Sorry, we don't sell ${plan.otherGoods} online right now.${range ? ` We stock ${range}.` : ''} Would you like to see some?`
+    return {
+      items: [],
+      facts: [`The store does not sell ${plan.otherGoods}. Say so plainly and mention only what we do stock: ${range || 'bedding'}.`],
+      match: 'none',
+      headline: '',
+      answer,
+    }
+  }
+
+  if (opts.notify && opts.repliesBefore) {
+    const soldOut = waitlistCandidates(items, opts)
+    if (soldOut.length > 0) {
+      return {
+        items: soldOut,
+        facts: [`The customer agreed to be told when ${soldOut[0].name} is back in stock. Confirm that and include [[WAITLIST:${soldOut[0].id}]].`],
+        match: 'partial',
+        headline: '',
+        focused: true,
+        answer: `Done! We'll let you know when ${soldOut[0].name} is back in stock. [[WAITLIST:${soldOut[0].id}]]`,
+      }
+    }
+  }
+
+  const live = opts.repliesBefore != null
+  const { chosen, shown } = live ? focusOf(items, plan, opts) : { chosen: null, shown: [] }
+  const seen = chosen ? [chosen] : shown
+  const latest = plan.latest ?? ''
+  const quoted = /\[Customer replied to:/i.test(opts.customerTurns?.[opts.customerTurns.length - 1] ?? '')
+
+  if (live && plan.asksTotal && seen.length > 0) {
+    const total = totalSelection(seen, opts.customerTurns ?? [], chosen != null)
+    if (total) return total
+  }
+  if (live && plan.intent !== 'order' && plan.intent !== 'colors' && plan.intent !== 'sizes') {
+    if (chosen && plan.pick != null && plan.pick < -1) return focusSelection(items, [chosen], plan, true)
+    if (plan.relation && chosen && !plan.anchorRef) {
+      return selectRelation(items, plan, { ...opts, anchorUrls: [chosen.permalink] })
+    }
+    if (!plan.relation) {
+      const pasted = itemsIn(items, latest)
+      if (pasted.length > 0) return focusSelection(items, pasted, plan, true)
+      if (chosen && plan.pick != null) return focusSelection(items, [chosen], plan, true)
+      if (chosen && plan.sameInOtherSize) {
+        return selectRelation(items, { ...plan, types: [], relation: { kind: 'other_size', keepColor: false } }, { ...opts, anchorUrls: [chosen.permalink] })
+      }
+      if (plan.priceOrder === 'cheaper' && seen.length > 0 && !quoted) {
+        const cheaper = cheaperSelection(items, plan, seen)
+        if (cheaper) return cheaper
+      }
+      if (plan.followUpOnly && !quoted && !plan.anchorRef) {
+        if (seen.length > 0) return focusSelection(items, seen, plan, chosen != null)
+        if (plan.intent === 'none') return selectBase(items, plan, opts)
+        const filtered = plan.sizeSlugs.length + plan.colors.length + plan.types.length + plan.designs.length > 0 || plan.maxPrice != null || plan.pieces != null
+        if (!filtered && !plan.photo && !plan.recommend && !plan.wantsPhotos) {
+          if (!plan.detail) return { items: [], facts: [], match: 'none', headline: '' }
+        }
+      }
+    }
+  }
+  if (live && plan.intent === 'sizes' && chosen && !plan.anchorRef) {
+    return selectBase(items, { ...plan, designs: [] }, { ...opts, anchorUrls: [chosen.permalink] })
+  }
+
+  if (live && plan.recommend && plan.intent === 'browse') {
+    const hot = /\b(?:hot|summer|warm\s+weather|cool)/i.test(latest)
+    const cold = /\b(?:cold|winter)\b/i.test(latest)
+    const guess: PlannedQuery = {
+      ...plan,
+      intent: 'search',
+      types: cold ? ['comforter'] : hot ? ['sheet_set'] : [],
+      material: hot ? 'cotton' : null,
+    }
+    const picked = selectBase(items, guess, opts)
+    return { ...picked, facts: [...picked.facts, RECOMMEND_RULE, ...specFacts(picked.items, 'comfort'), ...(plan.sizeSlugs.length === 0 ? ['Ask which bed size they need.'] : [])] }
+  }
+  const res = selectBase(items, plan.priceOrder === 'cheaper' ? { ...plan, priceOrder: 'low' } : plan, opts)
+  if (plan.intent !== 'search' || plan.relation || plan.photo || res.items.length === 0) return res
+  const topic = plan.detail ?? (plan.designs.length > 0 ? detailTopicOf(latest) : null)
+  if (topic) {
+    return {
+      ...res,
+      facts: [...res.facts, DETAIL_RULE[topic], ...specFacts(res.items, topic), UNKNOWN_DETAIL],
+      focused: true,
+      answer: res.soldOutNote ? undefined : detailAnswer(res.items[0], topic),
+    }
+  }
+  if (plan.recommend) {
+    return { ...res, facts: [...res.facts, RECOMMEND_RULE, ...specFacts(res.items, 'comfort')] }
+  }
+  return res
+}
+
+/** The sold-out product a "notify me" refers to. */
+function waitlistCandidates(all: CatalogueItem[], opts: SelectOptions): CatalogueItem[] {
+  const replies = opts.repliesBefore ?? []
+  for (let i = replies.length - 1; i >= 0 && i >= replies.length - 3; i--) {
+    const shown = itemsIn(all, replies[i]).filter((item) => !item.inStock)
+    if (shown.length > 0) return shown.slice(0, 1)
+  }
+  const turns = opts.customerTurns ?? []
+  const designs = [...new Set(all.map((i) => i.design))]
+  for (let i = turns.length - 1; i >= 0 && i >= turns.length - 3; i--) {
+    const earlier = planConversation(turns.slice(0, i + 1), { designs })
+    if (earlier.designs.length === 0) continue
+    const res = selectBase(all, { ...earlier, intent: 'search', relation: null }, {})
+    const soldOut = res.items.filter((item) => !item.inStock && earlier.designs.includes(item.design))
+    return res.soldOutNote || soldOut.length === res.items.length ? soldOut.slice(0, 1) : []
+  }
+  return []
+}
+
+const storeCache = new WeakMap<CatalogueSnapshot, StoreFacts>()
+
+function storeFactsOf(snapshot: CatalogueSnapshot): StoreFacts {
+  const cached = storeCache.get(snapshot)
+  if (cached) return cached
+  const items = snapshot.items
+  const stocked = prefer(items, (i) => i.inStock)
+  const types = [...new Set(stocked.map((i) => i.type))].filter((t) => t !== 'other').map((t) => TYPE_LABEL[t])
+  const sizes = SIZE_ORDER.filter((s) => s !== 'standard' && stocked.some((i) => i.sizeSlug === s)).map(sizeLabel)
+  const pieces = [...new Set(stocked.map((i) => i.pieces).filter((n): n is number => n != null))].sort((a, b) => a - b)
+  const materials = materialsLine(stocked)
+  const names = items.map((i) => i.name.toLowerCase()).join(' ')
+  const facts: StoreFacts = {
+    url: snapshot.storeUrl,
+    summary: [
+      types.length > 0 ? `The store sells${stocked.some((i) => i.type === 'other') ? '' : ' only'}: ${types.join(', ')}.` : '',
+      sizes.length > 0 ? `Bed sizes: ${sizes.join(', ')}.` : '',
+      pieces.length > 0 ? `Set sizes: ${pieces.map((n) => `${n}-piece`).join(', ')}.` : '',
+      materials ? `Materials: ${materials}.` : '',
+    ].filter(Boolean).join(' '),
+    prices: [...new Set(items.map((i) => i.priceAmount).filter((p): p is number => p != null))],
+    designs: snapshot.designs.map((d) => d.toLowerCase()),
+    notSold: ['rajai', 'razai', 'dohar'].filter((w) => !names.includes(w)),
+  }
+  storeCache.set(snapshot, facts)
+  return facts
 }
 
 function decryptSecret(ciphertext: string | null): string | null {
@@ -1479,9 +2238,10 @@ export async function retrieveCatalogue(
   opts: {
     loadSnapshot?: typeof loadCatalogue
     citedPermalinks?: string[]
-    customer?: CatalogueCustomer | null
     anchorUrls?: string[]
     shownUrls?: string[]
+    repliesBefore?: string[]
+    notify?: boolean
   } = {},
 ): Promise<ProductRetrieval> {
   const loaded = await loadAccountCatalogue(db, accountId, opts.loadSnapshot)
@@ -1498,11 +2258,17 @@ export async function retrieveCatalogue(
     const plan = planConversation(customerTurns, { designs: snapshot.designs })
     const selection = selectFromCatalogue(snapshot.items, plan, {
       citedPermalinks: opts.citedPermalinks,
-      customer: opts.customer,
       customerTurns,
       anchorUrls: opts.anchorUrls,
       shownUrls: opts.shownUrls,
+      repliesBefore: opts.repliesBefore,
+      notify: opts.notify,
     })
+    if (opts.notify && selection.answer?.includes('[[WAITLIST:')) plan.notify = true
+    // Nothing shown to follow up on, or goods the store does sell.
+    if (plan.intent !== 'none' && plan.followUpOnly && selection.items.length === 0 && selection.facts.length === 0) plan.intent = 'none'
+    if (plan.otherGoods && selection.items.length > 0) plan.intent = 'search'
+    if (plan.intent === 'none' && selection.focused && !plan.notify) plan.intent = 'search'
     return {
       configured,
       plan,
@@ -1515,6 +2281,7 @@ export async function retrieveCatalogue(
           : formatCatalogueExcerpt(item)
       }),
       isKnownPermalink: snapshot.isKnownPermalink,
+      store: storeFactsOf(snapshot),
     }
   } catch (err) {
     console.error('[woocommerce] retrieveCatalogue failed:', err)

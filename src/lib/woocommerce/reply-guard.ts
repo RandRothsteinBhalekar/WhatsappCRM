@@ -14,7 +14,8 @@
  * in stock" is an honest answer and passes through.
  */
 import { normalizePermalink, type CatalogueItem } from './catalogue'
-import { checkoutUrlFor, type ProductRetrieval } from './retrieve-products'
+import { checkoutUrlFor, orderLine, type ProductRetrieval } from './retrieve-products'
+import { isStoreQuestion, narrowsSearch } from './shopper-language'
 
 const CAPABILITY_REFUSAL_RE =
   /\b(?:do\s+not|don't|dont|cannot|can't|cant|unable\s+to|not\s+able\s+to)\s+(?:have\s+)?(?:real[\s-]?time\s+|direct\s+|live\s+)?(?:access|check|verify|browse|look\s+up|share|provide|send|confirm)\b[^.!?\n]{0,60}?\b(?:inventory|stock\s+(?:levels?|availability)|catalog(?:ue)?|website|product\s+links?|links?|real[\s-]?time\s+(?:data|information|info))\b/i
@@ -24,17 +25,17 @@ const PRODUCT_PATH_RE = /\/product\//i
 
 export type GuardedReply =
   | { action: 'send'; text: string; fallback?: boolean }
-  | { action: 'handoff'; reason: 'empty' | 'refusal' | 'duplicate' | 'truncated' | 'placeholder' }
+  | { action: 'handoff'; reason: 'empty' | 'refusal' | 'duplicate' | 'truncated' | 'placeholder' | 'unsupported' }
   | {
       action: 'retry'
-      reason: 'refusal' | 'duplicate' | 'truncated' | 'placeholder' | 'sold_out'
+      reason: 'refusal' | 'duplicate' | 'truncated' | 'placeholder' | 'sold_out' | 'unsupported'
       instruction: string
     }
 
 export type GuardRetrieval = Pick<
   ProductRetrieval,
   'configured' | 'plan' | 'items' | 'excerpts' | 'match' | 'headline' | 'isKnownPermalink' | 'soldOutNote'
->
+> & Partial<Pick<ProductRetrieval, 'focused' | 'answer' | 'notice'>>
 
 export const RETRY_INSTRUCTIONS = {
   refusal:
@@ -73,7 +74,7 @@ export function looksCutOff(text: string): boolean {
   const t = text.trim()
   if (t.length === 0 || t.length > 60) return false
   if (t.split(/\s+/).length < 2) return false
-  return !/[.!?…:;)\]。！？]|https?:\/\/|\p{Extended_Pictographic}/u.test(t)
+  return !/[.!?…:;)।\]。！？]|https?:\/\/|\p{Extended_Pictographic}/u.test(t)
 }
 
 function trimUrl(url: string): string {
@@ -164,6 +165,8 @@ export function guardProductReply(args: {
   /** Product URLs already sent earlier in this conversation. */
   sharedUrls?: readonly string[]
   allowRetry: boolean
+  /** Finds a claim the prompt does not support; returns the retry instruction. */
+  checkClaims?: (text: string) => string | null
 }): GuardedReply {
   const { retrieval, allowRetry } = args
   const prior =
@@ -184,7 +187,7 @@ export function guardProductReply(args: {
   }
 
   const fallback = (): GuardedReply => {
-    const list = buildProductListReply(retrieval)
+    const list = retrieval.answer || buildProductListReply(retrieval)
     if (!list || isDuplicate(list, prior)) {
       return { action: 'handoff', reason: 'refusal' }
     }
@@ -196,6 +199,13 @@ export function guardProductReply(args: {
       return { action: 'retry', reason: 'refusal', instruction: RETRY_INSTRUCTIONS.refusal }
     }
     return fallback()
+  }
+
+  const claim = args.checkClaims?.(text)
+  if (claim) {
+    if (allowRetry) return { action: 'retry', reason: 'unsupported', instruction: claim }
+    const safe = fallback()
+    return safe.action === 'send' ? safe : { action: 'handoff', reason: 'unsupported' }
   }
 
   const stripped = stripUnknownProductUrls(
@@ -214,7 +224,7 @@ export function guardProductReply(args: {
   if (retrieval.plan.intent === 'order' && retrieval.items.length > 0) {
     const lines = retrieval.items.slice(0, 3).flatMap((item) => {
       const url = checkoutUrlFor(item)
-      return url ? [`• ${item.name} — ${item.priceLabel} — ${url}`] : []
+      return url ? [`• ${orderLine(item, url)}`] : []
     })
     const forgotAll = lines.length > 0 && lines.every((line) => {
       const url = line.slice(line.lastIndexOf('https://'))
@@ -223,10 +233,20 @@ export function guardProductReply(args: {
     if (forgotAll) {
       return { action: 'send', text: `${stripped.text}\n\n${lines.join('\n')}` }
     }
-    return { action: 'send', text: stripped.text }
+    if (new Set(retrieval.items.map((i) => i.sizeSlug)).size < 2) return { action: 'send', text: stripped.text }
+    const sized = stripped.text.split('\n').map((line) => {
+      const id = line.match(/add-to-cart=(\d+)/)?.[1]
+      const hit = retrieval.items.find((i) => String(i.id) === id)
+      if (!hit?.size || line.trim().startsWith('http') || line.toLowerCase().includes(hit.size.toLowerCase())) return line
+      return line.replace(/https?:\/\//, `${hit.size} — $&`)
+    })
+    return { action: 'send', text: sized.join('\n') }
   }
 
   let finalText = stripped.text
+  if (retrieval.focused && retrieval.notice?.includes('already our lowest') && retrieval.answer && !/lowest|cheapest|least\s+expensive|nothing|no\s+cheaper|isn['’]?t|don['’]?t\s+have|start|sast|sabse/i.test(finalText)) {
+    return { action: 'send', text: retrieval.answer }
+  }
   if (retrieval.soldOutNote && !SAYS_SOLD_OUT_RE.test(finalText)) {
     if (allowRetry) {
       return { action: 'retry', reason: 'sold_out', instruction: RETRY_INSTRUCTIONS.sold_out }
@@ -234,8 +254,13 @@ export function guardProductReply(args: {
     finalText = `${retrieval.soldOutNote}\n\n${finalText}`
   }
 
+  const plan = retrieval.plan
+  const latest = plan.latest ?? ''
+  // An answer about a product already on screen needs no list under it.
+  const answersOnly = !!retrieval.focused && !plan.recommend && plan.pick == null && !plan.wantsPhotos && !retrieval.notice && !/https?:\/\/|\blinks?\b/i.test(latest)
   const linkable =
-    (retrieval.plan.intent === 'search' || retrieval.plan.intent === 'browse') &&
+    !answersOnly &&
+    (plan.intent === 'search' || plan.intent === 'browse') &&
     retrieval.items.length > 0 &&
     (retrieval.match !== 'none' || stripped.known === 0)
 
@@ -244,24 +269,52 @@ export function guardProductReply(args: {
 
   // An exact catalogue hit should not open with a false "we don't have that"
   // sentence, whether or not the model remembered to include links.
-  if (retrieval.match === 'exact' && retrieval.items.length > 0 && FALSE_MISS_RE.test(finalText)) {
+  const honestMiss = !!retrieval.focused || plan.priceOrder === 'cheaper' || plan.relation?.kind === 'cheaper' || narrowsSearch(latest) || isStoreQuestion(latest) ||
+    /\b(?:ship\w*|deliver\w*|cod|gift[\s-]?wrap\w*|payment|return)\b/i.test(latest)
+  if (!honestMiss && retrieval.match === 'exact' && retrieval.items.length > 0 && FALSE_MISS_RE.test(finalText)) {
     const cleaned = finalText
-      .replace(/^[^\n.!?]*(?:don['’]?t|do not)\s+have[^\n.!?]*[.!?]?\s*[\p{Extended_Pictographic}\uFE0F]*\s*/iu, '')
+      .replace(/^(?:[^\n.!?]|\.(?=\d))*(?:don['’]?t|do not)\s+have(?:[^\n.!?]|\.(?=\d))*[.!?]?\s*[\p{Extended_Pictographic}\uFE0F]*\s*/iu, '')
       .trim()
     finalText = cleaned || retrieval.headline || 'Here is a match from our store:'
   }
 
   if (linkable && stripped.known === 0) {
-    const links = retrieval.items
+    const lower = finalText.toLowerCase()
+    const named = retrieval.items.filter((i) => i.design && lower.includes(i.design.toLowerCase()))
+    const links = (named.length > 0 ? named : retrieval.items)
       .slice(0, 3)
       .map((i) => `• ${productLine(i)}`)
       .join('\n')
     const lead =
-      retrieval.match === 'exact' && FALSE_MISS_RE.test(finalText)
+      !honestMiss && retrieval.match === 'exact' && FALSE_MISS_RE.test(finalText)
         ? retrieval.headline || 'Here is a match from our store:'
         : finalText
     return { action: 'send', text: `${lead}\n\n${links}` }
   }
 
-  return { action: 'send', text: finalText }
+  if (linkable && plan.sizeSlugs.length > 1) {
+    const linked = new Set(productUrls(finalText).map(normalizePermalink))
+    const covered = new Set(retrieval.items.filter((i) => linked.has(normalizePermalink(i.permalink))).map((i) => i.sizeSlug))
+    const missing = plan.sizeSlugs
+      .filter((s) => !covered.has(s))
+      .map((s) => retrieval.items.find((i) => i.sizeSlug === s && i.inStock))
+      .filter((i): i is CatalogueItem => !!i)
+    if (missing.length > 0) finalText = `${finalText}\n\n${missing.map((i) => `• ${productLine(i)}`).join('\n')}`
+  }
+  return { action: 'send', text: withSizes(finalText, retrieval.items) }
+}
+
+/** Two sizes in one list: each line has to say which size it is. */
+function withSizes(text: string, items: CatalogueItem[]): string {
+  if (new Set(items.map((i) => i.sizeSlug)).size < 2) return text
+  return text
+    .split('\n')
+    .map((line) => {
+      const urls = productUrls(line)
+      if (urls.length !== 1) return line
+      const item = items.find((i) => normalizePermalink(i.permalink) === normalizePermalink(urls[0]))
+      if (!item?.size || line.toLowerCase().includes(item.size.toLowerCase())) return line
+      return line.replace(urls[0], `${item.size} — ${urls[0]}`)
+    })
+    .join('\n')
 }

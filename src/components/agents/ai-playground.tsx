@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useTranslations } from 'next-intl';
-import { Bot, RotateCcw, Send, Loader2, UserCircle2, ArrowRight } from 'lucide-react';
+import { Bot, RotateCcw, Send, Loader2, UserCircle2, ArrowRight, ExternalLink } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 
@@ -12,6 +12,10 @@ interface Turn {
   content: string;
   /** assistant-only: the agent signalled a human handoff on this turn. */
   handoff?: boolean;
+  /** assistant-only: the Buy now button a customer would get. */
+  button?: { label: string; url: string };
+  /** What the model should remember of this turn, when it differs from `content`. */
+  context?: string;
 }
 
 export function AiPlayground({ onGoToSetup }: { onGoToSetup?: () => void }) {
@@ -39,7 +43,7 @@ export function AiPlayground({ onGoToSetup }: { onGoToSetup?: () => void }) {
         headers: { 'Content-Type': 'application/json' },
         // Send only role+content — the server ignores anything else.
         body: JSON.stringify({
-          messages: next.map((t) => ({ role: t.role, content: t.content })),
+          messages: next.map((t) => ({ role: t.role, content: t.context ?? t.content })),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -63,6 +67,11 @@ export function AiPlayground({ onGoToSetup }: { onGoToSetup?: () => void }) {
               ? data.reply
               : '',
           handoff: Boolean(data.handoff),
+          button:
+            typeof data.button?.label === 'string' && typeof data.button?.url === 'string'
+              ? { label: data.button.label, url: data.button.url }
+              : undefined,
+          context: typeof data.context === 'string' ? data.context : undefined,
         },
       ]);
     } catch {
@@ -145,6 +154,17 @@ export function AiPlayground({ onGoToSetup }: { onGoToSetup?: () => void }) {
               )}
             >
               {turn.content && <p className="whitespace-pre-wrap">{turn.content}</p>}
+              {turn.button && (
+                <a
+                  href={turn.button.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-2 flex items-center justify-center gap-1.5 border-t border-border/50 pt-2 font-medium text-primary hover:underline"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  {turn.button.label}
+                </a>
+              )}
               {turn.role === 'assistant' && turn.handoff && (
                 <p
                   className={cn(

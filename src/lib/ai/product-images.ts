@@ -32,7 +32,7 @@ export function isThinPhotoIntro(text: string): boolean {
 }
 
 export interface PhotoIntroArgs {
-  plan: Pick<PlannedQuery, 'relation' | 'photo' | 'sizeSlugs' | 'wantsPhotos'>
+  plan: Pick<PlannedQuery, 'relation' | 'photo' | 'sizeSlugs' | 'wantsPhotos' | 'hinglish'>
   headline?: string
   images: readonly CatalogueItem[]
   /** True when this turn is showing the closest catalogue match to a customer photo. */
@@ -60,15 +60,22 @@ export function buildPhotoIntro(args: PhotoIntroArgs): string {
     return `This looks like our ${name}. Would you like to see similar designs?`
   }
 
+  if (plan.hinglish) {
+    const size = sizeLabel(plan.sizeSlugs)
+    const more = plan.relation?.kind === 'other_design' ? 'aur ' : ''
+    return `Yeh ${n === 1 ? 'raha' : 'rahe'} ${size ? `${size} size ${n === 1 ? 'ka' : 'ke'} ` : ''}${more}${n === 1 ? 'design' : 'options'}:`
+  }
+
   if (plan.relation?.kind === 'other_design') {
     const size = sizeLabel(plan.sizeSlugs)
+    if (n === 1) return `Here is another design${size ? ` in ${size}` : ''} you might like:`
     if (size) return `Here are ${n} other designs in ${size} you might like:`
     return `Here are ${n} other designs you might like:`
   }
 
   const headline = (args.headline ?? '').trim().replace(/:+\s*$/, '')
   if (headline) {
-    return n === 1 ? `${headline}:` : `${headline} (${n}):`
+    return `${headline}:`
   }
 
   const size = sizeLabel(plan.sizeSlugs)

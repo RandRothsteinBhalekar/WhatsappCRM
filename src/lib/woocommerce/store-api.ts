@@ -1,4 +1,4 @@
-import { catalogueBlurb, includedItemsFrom, inferSize, plainText } from './infer-size'
+import { catalogueBlurb, includedItemsFrom, inferSize, productSpecsFrom, plainText } from './infer-size'
 import { assertStoreUrlDeliverable, normalizeStoreUrl } from './store-url'
 
 const BLURB_MAX = 1500
@@ -24,6 +24,7 @@ export interface WooProduct {
   blurb?: string | null
   /** Store's "Included" / "What's Inside" list, when present. */
   included?: string | null
+  specs?: import('./infer-size').ProductSpecs | null
   /** First product image URL when the API provides one. */
   imageUrl?: string | null
   /** Up to MAX_GALLERY_IMAGES gallery image URLs, cover first. */
@@ -171,6 +172,7 @@ export function mapStoreProduct(raw: StoreProductRaw): WooProduct | null {
     sku: raw.sku?.trim() || null,
     blurb,
     included: includedItemsFrom(raw.short_description, raw.description),
+    specs: productSpecsFrom(raw.short_description, raw.description),
     categoryNames,
   }
 }

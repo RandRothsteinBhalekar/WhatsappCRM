@@ -7,7 +7,7 @@
  * in memory; size, type, colour and price are then filtered locally.
  */
 import { colorFamiliesOf } from './colors'
-import { includesQuiltCoverFrom } from './infer-size'
+import { includesQuiltCoverFrom, type ProductSpecs } from './infer-size'
 import { patternFamiliesOf } from './patterns'
 import { fetchRestProductPage } from './rest-api'
 import { fetchStoreProductPage, type WooProduct } from './store-api'
@@ -46,6 +46,8 @@ export interface CatalogueItem {
   includesQuiltCover?: boolean
   /** "100% Cotton" or "Cotton Feel" when category names say so. */
   material?: string | null
+  /** Care instructions and measurements from the product page. */
+  specs?: ProductSpecs
 }
 
 export interface CatalogueSnapshot {
@@ -163,6 +165,7 @@ export function toCatalogueItem(product: WooProduct): CatalogueItem {
     included: product.included ?? null,
     includesQuiltCover: includesQuiltCoverFrom(product.included, parsed.type, parsed.pieces),
     material: materialFromCategories(product.categoryNames),
+    ...(product.specs ? { specs: product.specs } : {}),
   }
 }
 

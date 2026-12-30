@@ -130,6 +130,34 @@ export function includedItemsFrom(
   return extract(shortHtml) ?? extract(descriptionHtml)
 }
 
+/** Care instructions and measurements the store published, when it did. */
+export interface ProductSpecs {
+  care?: string
+  fit?: string
+}
+
+const CARE_SPEC_RE =
+  /\b(?:machine[\s-]?wash\w*|cold\s+wash|warm\s+wash|gentle\s+(?:cycle|wash)|hand[\s-]?wash\w*|tumble[\s-]?dr\w*|line[\s-]?dr\w*|do\s+not\s+(?:bleach|iron|tumble)|care\s+instructions?|washing\s+instructions?)\b|\d{2}\s*(?:°|degrees)/i
+const FIT_SPEC_RE =
+  /\b\d{2,3}\s*(?:cm)?\s*[x×]\s*\d{2,3}|\b(?:deep|extra[\s-]deep)[\s-](?:pocket|wall|fitted)\w*|\b(?:wall|pocket|mattress)\s+(?:depth|height)\b|\d{2}\s*cm\s+(?:deep|wall|depth|drop|pocket)|\bfits?\s+mattress(?:es)?\s+up\s+to\b/i
+
+export function productSpecsFrom(
+  shortHtml: string | null | undefined,
+  descriptionHtml: string | null | undefined,
+): ProductSpecs | null {
+  const lines = `${shortHtml ?? ''}\n${descriptionHtml ?? ''}`
+    .replace(/<\/(?:p|div|li|h[1-6]|tr)>|<br\s*\/?>/gi, '\n')
+    .split('\n')
+    .flatMap((line) => plainText(line).split(/(?<=[.!?])\s+/))
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const pick = (re: RegExp) => [...new Set(lines.filter((l) => re.test(l)))].join(' ').slice(0, 400)
+  const care = pick(CARE_SPEC_RE)
+  const fit = pick(FIT_SPEC_RE)
+  if (!care && !fit) return null
+  return { ...(care ? { care } : {}), ...(fit ? { fit } : {}) }
+}
+
 /**
  * Whether a product includes a quilt cover. Uses the store's Included list
  * when present; falls back to 5+ piece sets when no list was published.

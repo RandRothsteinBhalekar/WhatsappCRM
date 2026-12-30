@@ -30,7 +30,7 @@ export interface WaitlistRow {
  */
 export async function enrollStockWaitlist(
   args: WaitlistEnrollArgs,
-): Promise<{ enrolled: boolean; rowId?: string }> {
+): Promise<{ enrolled: boolean; rowId?: string; failed?: boolean }> {
   const fromItems = args.items?.find((i) => i.id === args.productId)
   const productName = args.productName ?? fromItems?.name ?? null
   const permalink = args.permalink ?? fromItems?.permalink ?? null
@@ -52,7 +52,7 @@ export async function enrollStockWaitlist(
   if (error?.code === '23505') return { enrolled: false }
   if (error) {
     console.error('[waitlist] enroll failed:', error)
-    return { enrolled: false }
+    return { enrolled: false, failed: true }
   }
   return { enrolled: true, rowId: data?.id as string | undefined }
 }

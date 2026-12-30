@@ -6,8 +6,12 @@ const h = vi.hoisted(() => ({
   engineSendCtaUrl: vi.fn(),
   engineSendTemplate: vi.fn(),
   decrypt: vi.fn((s: string) => s),
+  inStock: true,
 }))
 
+vi.mock('./catalogue', () => ({
+  loadCatalogue: async () => ({ items: [{ id: 10, inStock: h.inStock }] }),
+}))
 vi.mock('./orders', () => ({
   customerHasOrderSince: h.customerHasOrderSince,
 }))
@@ -25,6 +29,7 @@ vi.mock('@/lib/whatsapp/encryption', () => ({
 import { processAccountFollowups } from './purchase-followup'
 
 const NOW = new Date('2026-12-23T10:00:00.000Z')
+const QUIET = '2026-12-22T12:00:00.000Z'
 
 function dbStub(opts: {
   rows?: Record<string, unknown>[]
@@ -110,20 +115,33 @@ const dueRow = {
 describe('processAccountFollowups', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    h.inStock = true
     h.customerHasOrderSince.mockResolvedValue(false)
     h.engineSendText.mockResolvedValue({ whatsapp_message_id: 'wamid.1' })
     h.engineSendCtaUrl.mockResolvedValue({ whatsapp_message_id: 'wamid.2' })
     h.engineSendTemplate.mockResolvedValue({ whatsapp_message_id: 'wamid.3' })
   })
 
-  it('sends text plus Buy now when inside the 24h window', async () => {
+  it('sends the link as text when the Buy now button fails', async () => {
+    h.engineSendCtaUrl.mockRejectedValue(new Error('nope'))
     const db = dbStub({
       rows: [dueRow],
       contact: { id: 'c1', phone: '61400000000', marketing_opt_out_at: null },
-      lastCustomerAt: NOW.toISOString(),
+      lastCustomerAt: QUIET,
     })
     const result = await processAccountFollowups(db as never, config, { now: NOW })
-    expect(h.engineSendText).toHaveBeenCalled()
+    expect(h.engineSendText.mock.calls[0][0].text).toContain(dueRow.checkout_url)
+    expect(result.sent).toBe(1)
+  })
+
+  it('sends one Buy now message when inside the 24h window', async () => {
+    const db = dbStub({
+      rows: [dueRow],
+      contact: { id: 'c1', phone: '61400000000', marketing_opt_out_at: null },
+      lastCustomerAt: QUIET,
+    })
+    const result = await processAccountFollowups(db as never, config, { now: NOW })
+    expect(h.engineSendText).not.toHaveBeenCalled()
     expect(h.engineSendCtaUrl).toHaveBeenCalledWith(
       expect.objectContaining({
         displayText: 'Buy now',
@@ -138,7 +156,7 @@ describe('processAccountFollowups', () => {
     const db = dbStub({
       rows: [dueRow],
       contact: { id: 'c1', phone: '61400000000', marketing_opt_out_at: null },
-      lastCustomerAt: NOW.toISOString(),
+      lastCustomerAt: QUIET,
     })
     const result = await processAccountFollowups(db as never, config, { now: NOW })
     expect(h.engineSendText).not.toHaveBeenCalled()
@@ -192,11 +210,32 @@ describe('processAccountFollowups', () => {
     expect(result.staffFallback).toBe(1)
   })
 
+  it('skips a product that has sold out', async () => {
+    h.inStock = false
+    const db = dbStub({ rows: [dueRow], contact: { id: 'c1', phone: '614' }, lastCustomerAt: QUIET })
+    const result = await processAccountFollowups(db as never, config, { now: NOW })
+    expect(result.skipped).toBe(1)
+    expect(h.engineSendCtaUrl).not.toHaveBeenCalled()
+  })
+
+  it('waits while the customer is still chatting', async () => {
+    const db = dbStub({ rows: [dueRow], contact: { id: 'c1', phone: '614' }, lastCustomerAt: NOW.toISOString() })
+    await processAccountFollowups(db as never, config, { now: NOW })
+    expect(h.engineSendCtaUrl).not.toHaveBeenCalled()
+    expect(db.updates[0]).toHaveProperty('due_at')
+  })
+
+  it('drops follow-ups that are days overdue', async () => {
+    const db = dbStub({ rows: [{ ...dueRow, due_at: '2026-12-15T10:00:00.000Z' }], contact: { id: 'c1' } })
+    const result = await processAccountFollowups(db as never, config, { now: NOW })
+    expect(result.skipped).toBe(1)
+  })
+
   it('does not send on dry run', async () => {
     const db = dbStub({
       rows: [dueRow],
       contact: { id: 'c1', phone: '61400000000', marketing_opt_out_at: null },
-      lastCustomerAt: NOW.toISOString(),
+      lastCustomerAt: QUIET,
     })
     const result = await processAccountFollowups(db as never, config, {
       now: NOW,

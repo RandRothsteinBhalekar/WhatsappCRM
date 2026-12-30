@@ -10,7 +10,6 @@ import {
   WAITLIST_SENTINEL_RE,
 } from './defaults'
 import {
-  PHOTO_INTRO_FALLBACK,
   PHOTOS_ALREADY_SENT,
   buildPhotoIntro,
   isThinPhotoIntro,
@@ -117,7 +116,7 @@ export function cleanPhotoIntro(text: string): string {
   // Drop a trailing "here" / "below" / ":" that lost its link.
   out = out
     .split('\n')
-    .map((line) => {
+    .map((line, index, lines) => {
       const trimmed = line.trim()
       if (DANGLING_LEADIN_RE.test(trimmed) && !/https?:\/\//i.test(trimmed)) {
         return trimmed
@@ -128,8 +127,9 @@ export function cleanPhotoIntro(text: string): string {
       // "Sure! 😊 You can explore our other designs here" → keep the Sure! intro
       // when the rest of the line is only the dangling lead-in.
       const withoutLeadin = trimmed.replace(DANGLING_LEADIN_RE, '').replace(/[:.\s]+$/, '').trim()
+      const leadIn = /:\s*$/.test(trimmed) && index === lines.length - 1 && /\b(?:explore|see|view|check|browse|find)\b/i.test(trimmed)
       if (
-        withoutLeadin !== trimmed &&
+        leadIn &&
         !/https?:\/\//i.test(trimmed) &&
         /\b(?:designs?|products?|options?|patterns?|colours?|colors?|photos?|pictures?|images?)\b/i.test(
           trimmed,
@@ -158,12 +158,31 @@ function introOnlyText(text: string): string {
     if (!t) return false
     if (/^[-*•]\s/.test(t)) return false
     if (/^https?:\/\//i.test(t)) return false
+    // "Nothing under $60, they start at $79" is the answer, not a listing.
+    if (!/https?:\/\//i.test(t) && !/\b\d+[\s-]?piece\b/i.test(t) && EXPLAINS_RE.test(t)) return true
     // Name — size — $price (with or without a link) belongs in the caption.
     if (PRODUCT_LINE_RE.test(t)) return false
     if (/\b\d+-piece\b/i.test(t) && /\$\s?\d/.test(t)) return false
     return true
   })
-  return lines.join('\n').trim()
+  // The answer was in a dropped price line; a lone closing question is no intro.
+  const kept = lines.join('\n').trim()
+  const dropped = text.split('\n').some((l) => l.trim() && !lines.includes(l))
+  if (dropped && /^[^.!?\n]*\?[\s\p{Extended_Pictographic}\uFE0F]*$/u.test(kept) && /\b(?:kaun|konsa|kaunsa|in\s?me|inme|aapko|kya)\b/i.test(kept)) return ''
+  if (dropped && /^(?:would|do|shall|can|which|what|are|want|any)\b[^.!]*\?[\s\p{Extended_Pictographic}\uFE0F]*$/iu.test(kept)) return ''
+  return kept.replace(/:[ \t]*\n(?=\S)/g, '.\n')
+}
+
+const EXPLAINS_RE = /\b(?:sorry|unfortunately|don['’]?t have|do not have|nothing|no\s+\w+|start(?:s|ing)?\s+(?:at|from)|range|under|below|budget|confirm)\b/i
+
+/** Tidy a text-only reply without cutting its sentences. */
+function cleanTextReply(text: string): string {
+  return text
+    .replace(/[ \t]*\bhere(?:['’]s|\s+is)\s+(?:how\s+it\s+looks|(?:a|the)\s+(?:photo|picture|image)(?:\s+of\s+it)?)\s*:[ \t]*/i, '')
+    .replace(/[ \t]+([.,;:!?])(?=\s|$)/g, '$1')
+    .replace(/\s*:\s*$/, (m) => (text.trim().length > m.length ? '.' : m))
+    .replace(/\bhere\s*$/i, 'here.')
+    .trim()
 }
 
 function normalizeDesign(item: CatalogueItem): string {
@@ -229,7 +248,7 @@ export interface FinalizeArgs {
   retrieval: Pick<
     ProductRetrieval,
     'items' | 'plan' | 'headline' | 'photoMatchIds'
-  >
+  > & Partial<Pick<ProductRetrieval, 'notice' | 'focused'>>
   /** Product permalinks already sent earlier in this conversation (text or photo). */
   shownUrls?: readonly string[]
   /** Permalinks already sent as WhatsApp image captions in this chat. */
@@ -266,7 +285,7 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
     // The model promised to notify but forgot the marker; keep the promise
     // when there is exactly one sold-out product it can mean.
     const soldOut = args.retrieval.items.filter((i) => !i.inStock)
-    if (soldOut.length === 1) waitlistIds = [soldOut[0].id]
+    if (soldOut.length > 0) waitlistIds = [soldOut[0].id]
   }
   if (!text && waitlistIds.length > 0) {
     text = "Thanks! We'll notify you when that item is back in stock. 😊"
@@ -285,7 +304,9 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
   const sizeSlugs = plan.sizeSlugs ?? []
 
   let imagedItems: CatalogueItem[] = []
-  for (const id of imagesParsed.ids) {
+  // Photos would replace the answer to a question about one product.
+  const keepAnswer = (!!args.retrieval.focused || !!plan.recommend || (plan.sizeSlugs?.length ?? 0) > 1) && !wantsPhotos
+  for (const id of keepAnswer ? [] : imagesParsed.ids) {
     const item = byId.get(id)
     if (item?.imageUrl) imagedItems.push(item)
   }
@@ -395,20 +416,27 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
 
   // Wanted photos but every candidate was already sent. A customer photo
   // is about the new picture, not whatever was sent earlier in the chat.
-  if (wantsPhotos && imagedItems.length === 0 && sentPhotos.size > 0 && !plan.photo) {
+  if (wantsPhotos && imagedItems.length === 0 && sentPhotos.size > 0 && !plan.photo && eligiblePool.length > 0) {
     return {
-      text: PHOTOS_ALREADY_SENT,
+      text: args.retrieval.focused
+        ? `${PHOTOS_ALREADY_SENT}\n\n${eligiblePool.slice(0, MAX_IMAGE_PRODUCTS).map((i) => `• ${productImageCaption(i).split('\n').join(' — ')}`).join('\n')}`
+        : PHOTOS_ALREADY_SENT,
       images: [],
       waitlistIds,
     }
   }
 
   if (imagedItems.length > 0) {
+    const listed = /https?:\/\//.test(text)
     text = stripImagedProducts(text, imagedItems)
+    if (listed && /^[^.!?\n]*\?[\s\p{Extended_Pictographic}\uFE0F]*$/u.test(text) && /^(?:would|do|shall|which|what|want|any)\b|\b(?:kaun|konsa|kaunsa|in\s?me|aapko)\b/i.test(text)) text = ''
     // Also strip non-imaged product lines on photo turns (match-only / photo lists).
     text = introOnlyText(text)
     text = cleanPhotoIntro(text)
-    if (isThinPhotoIntro(text)) {
+    const notice = args.retrieval.notice
+    if (notice && !isPhotoMatchTurn && !/\b(?:sorry|unfortunately|don['’]?t|do not|no|nothing|not|nahi|all our)\b/i.test(text)) {
+      text = /:\s*$/.test(notice) ? notice : `${notice} Here are the closest options:`
+    } else if (isThinPhotoIntro(text)) {
       text = buildPhotoIntro({
         plan,
         headline: args.retrieval.headline,
@@ -433,7 +461,8 @@ export function finalizeOutbound(args: FinalizeArgs): FinalizedReply {
   }
 
   text = toWhatsAppText(text)
-  text = cleanPhotoIntro(text)
+  if (imagedItems.length > 0) text = cleanPhotoIntro(text)
+  else if (resentPicks.length === 0) text = cleanTextReply(text)
 
   if (imagedItems.length > 0 && isThinPhotoIntro(text)) {
     text = buildPhotoIntro({

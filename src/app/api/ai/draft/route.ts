@@ -96,8 +96,6 @@ export async function POST(request: Request) {
       config,
       messages,
       mode: 'draft',
-      contactId:
-        typeof conversation.contact_id === 'string' ? conversation.contact_id : null,
     })
 
     // Record spend on the account's BYO key. Best-effort + via the

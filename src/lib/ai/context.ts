@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@/lib/db/supabase-types'
 import { productUrls } from '@/lib/woocommerce/reply-guard'
+import { buttonContextText } from '@/lib/woocommerce/buy-button'
 import type { ChatMessage } from './types'
 import { formatQuoteLine } from '@/lib/woocommerce/photo-match-line'
 import { aiContextMessageLimit } from './defaults'
@@ -10,6 +11,54 @@ interface DbMessage {
   content_type: string
   content_text: string | null
   reply_to_message_id?: string | null
+  interactive_payload?: unknown
+  created_at?: string | Date | null
+}
+
+/** A longer silence starts a new conversation. */
+export const SESSION_GAP_MS = 3 * 24 * 60 * 60 * 1000
+
+function timeOf(m: { created_at?: string | Date | null }): number | null {
+  if (!m.created_at) return null
+  const t = new Date(m.created_at).getTime()
+  return Number.isFinite(t) ? t : null
+}
+
+/** Newest-first rows up to the first long gap. */
+function currentSession<T extends { created_at?: string | Date | null }>(rows: T[]): T[] {
+  for (let i = 1; i < rows.length; i++) {
+    const newer = timeOf(rows[i - 1])
+    const older = timeOf(rows[i])
+    if (newer != null && older != null && newer - older > SESSION_GAP_MS) return rows.slice(0, i)
+  }
+  return rows
+}
+
+/** Body and destination of a sent link button (Buy now), or null. */
+function linkButton(m: Pick<DbMessage, 'content_text' | 'interactive_payload'>): {
+  body: string
+  label: string
+  url: string
+} | null {
+  let payload = m.interactive_payload
+  if (typeof payload === 'string') {
+    try {
+      payload = JSON.parse(payload)
+    } catch {
+      return null
+    }
+  }
+  const p = payload as { kind?: unknown; body?: unknown; display_text?: unknown; url?: unknown } | null
+  if (!p || p.kind !== 'cta_url' || typeof p.url !== 'string') return null
+  const body = (m.content_text || (typeof p.body === 'string' ? p.body : '')).trim()
+  if (!body) return null
+  return { body, label: typeof p.display_text === 'string' ? p.display_text : 'Buy now', url: p.url }
+}
+
+/** Put the link first so trimming a long quote keeps the product id. */
+function quoteSource(m: Pick<DbMessage, 'content_text' | 'interactive_payload'>): string | null {
+  const button = linkButton(m)
+  return button ? `${button.url} ${button.body}` : m.content_text
 }
 
 /** Longest quoted parent we pass to the model. Keeps product names, drops essays. */
@@ -17,7 +66,7 @@ const QUOTE_MAX_CHARS = 200
 
 /** Content types that can carry usable text for the LLM (captions,
  *  Whisper transcripts, vision descriptions). */
-const CONTEXT_CONTENT_TYPES = ['text', 'audio', 'image'] as const
+const CONTEXT_CONTENT_TYPES = ['text', 'audio', 'image', 'interactive'] as const
 
 /**
  * Fetch the last N messages with usable text and map them to the
@@ -36,7 +85,7 @@ export async function buildConversationContext(
   // Over-fetch slightly so filtering empty media rows still fills the window.
   const { data, error } = await db
     .from('messages')
-    .select('id, sender_type, content_type, content_text, reply_to_message_id')
+    .select('id, sender_type, content_type, content_text, reply_to_message_id, interactive_payload, created_at')
     .eq('conversation_id', conversationId)
     .in('content_type', [...CONTEXT_CONTENT_TYPES])
     .order('created_at', { ascending: false })
@@ -45,14 +94,22 @@ export async function buildConversationContext(
   if (error) throw error
 
   const fetched = (data ?? []) as DbMessage[]
-  const rows = fetched
-    .filter((m) => m.content_text && m.content_text.trim())
+  const usable = fetched
+    .filter((m) =>
+      // Of the interactive messages, only link buttons we sent are history.
+      m.content_type === 'interactive'
+        ? m.sender_type !== 'customer' && linkButton(m) != null
+        : m.content_text && m.content_text.trim() && !/^\[Unsupported message type:/.test(m.content_text),
+    )
     .slice(0, limit)
-    .reverse()
+  const rows = currentSession(usable).reverse()
   const quotes = await loadQuotedParents(db, conversationId, rows, fetched)
 
   return rows.map((m) => {
-    const content = m.content_text!.trim()
+    const button = m.content_type === 'interactive' ? linkButton(m) : null
+    const content = button
+      ? buttonContextText(button.body, button.label, button.url)
+      : m.content_text!.trim()
     const quote =
       m.sender_type === 'customer' && m.reply_to_message_id
         ? quotes.get(m.reply_to_message_id)
@@ -86,7 +143,7 @@ async function loadQuotedParents(
   if (wanted.size === 0) return quotes
 
   const known = new Map<string, string | null>()
-  for (const m of fetched) if (m.id) known.set(m.id, m.content_text)
+  for (const m of fetched) if (m.id) known.set(m.id, quoteSource(m))
   const missing: string[] = []
   for (const id of wanted) {
     if (known.has(id)) {
@@ -101,12 +158,12 @@ async function loadQuotedParents(
     try {
       const { data, error } = await db
         .from('messages')
-        .select('id, content_text')
+        .select('id, content_text, interactive_payload')
         .eq('conversation_id', conversationId)
         .in('id', missing)
       if (!error) {
-        for (const row of (data ?? []) as { id: string; content_text: string | null }[]) {
-          const text = cleanQuote(row.content_text)
+        for (const row of (data ?? []) as (Pick<DbMessage, 'content_text' | 'interactive_payload'> & { id: string })[]) {
+          const text = cleanQuote(quoteSource(row))
           if (text) quotes.set(row.id, text)
         }
       }
@@ -136,7 +193,7 @@ export async function loadSentPhotoUrls(
   try {
     const { data, error } = await db
       .from('messages')
-      .select('content_text')
+      .select('content_text, created_at')
       .eq('conversation_id', conversationId)
       .eq('sender_type', 'bot')
       .eq('content_type', 'image')
@@ -148,7 +205,9 @@ export async function loadSentPhotoUrls(
     }
     const urls: string[] = []
     const seen = new Set<string>()
-    for (const row of (data ?? []) as { content_text: string | null }[]) {
+    for (const row of (data ?? []) as { content_text: string | null; created_at?: string | Date | null }[]) {
+      const at = timeOf(row)
+      if (at != null && Date.now() - at > SESSION_GAP_MS) break
       for (const url of productUrls(row.content_text ?? '')) {
         if (seen.has(url)) continue
         seen.add(url)

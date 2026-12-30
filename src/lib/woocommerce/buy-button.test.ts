@@ -64,6 +64,16 @@ describe('buy button helpers', () => {
     expect(target?.item.id).toBe(item.id)
   })
 
+  it('follows up on the product the reply led with', () => {
+    const [a, b] = snap.items.filter((item) => item.inStock)
+    const cat = retrieval(['hello'])
+    const target = shownFollowupTarget(
+      { ...cat, items: [a, b] },
+      `${b.permalink}\n${a.permalink}`,
+    )
+    expect(target?.item.id).toBe(b.id)
+  })
+
   it('skips sold-out products', () => {
     const soldOut = snap.items.find((row) => !row.inStock)!
     const cat = retrieval(['hello'])

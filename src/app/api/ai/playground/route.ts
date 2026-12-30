@@ -7,6 +7,7 @@ import { finalizeOutbound } from '@/lib/ai/finalize-reply'
 import { asksToBeNotified, productUrlsInMessages } from '@/lib/ai/query'
 import { AiError, type ChatMessage } from '@/lib/ai/types'
 import { getT } from '@/lib/i18n/translate'
+import { BUY_NOW_LABEL, buttonContextText } from '@/lib/woocommerce/buy-button'
 
 const t = getT('Api')
 
@@ -87,6 +88,16 @@ export async function POST(request: Request) {
       shownUrls: productUrlsInMessages(messages),
       waitlistConsent: asksToBeNotified(messages),
     })
+    if (composed.buyButton) {
+      const { body: buttonBody, target } = composed.buyButton
+      return NextResponse.json({
+        reply: buttonBody,
+        handoff: false,
+        images: [],
+        button: { label: BUY_NOW_LABEL, url: target.checkoutUrl },
+        context: buttonContextText(buttonBody, BUY_NOW_LABEL, target.checkoutUrl),
+      })
+    }
     return NextResponse.json({
       reply: finalized.text,
       handoff: composed.handoff,

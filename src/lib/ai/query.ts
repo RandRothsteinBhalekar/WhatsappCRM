@@ -32,7 +32,7 @@ export function asksToBeNotified(messages: ChatMessage[]): boolean {
   return offer != null && NOTIFY_OFFER_RE.test(offer) && YES_RE.test(last)
 }
 
-const RECENT_CUSTOMER_TURNS = 6
+const RECENT_CUSTOMER_TURNS = 10
 const MAX_TURN_CHARS = 300
 /** Photo turns carry a vision sentence after the caption. Keep that sentence. */
 const PHOTO_TURN_CHARS = 1500
@@ -50,6 +50,29 @@ const GREETING_ONLY_RE =
  * pings so the planner still answers the unanswered photo.
  */
 export function recentCustomerTurns(messages: ChatMessage[]): string[] {
+  return recentCustomerIndexes(messages).map((i) => turnText(messages[i].content))
+}
+
+function turnText(raw: string): string {
+  const content = raw.trim()
+  return clampTurn(content, PHOTO_TURN_RE.test(content) ? PHOTO_TURN_CHARS : MAX_TURN_CHARS)
+}
+
+/**
+ * For each turn of `recentCustomerTurns`, the bot's reply just before it
+ * (text and photo captions joined), or '' when there was none.
+ */
+export function repliesBeforeTurns(messages: ChatMessage[]): string[] {
+  return recentCustomerIndexes(messages).map((index) => {
+    const parts: string[] = []
+    let i = index - 1
+    while (i >= 0 && messages[i].role === 'user') i--
+    for (; i >= 0 && messages[i].role !== 'user'; i--) parts.unshift(messages[i].content)
+    return parts.join('\n')
+  })
+}
+
+function recentCustomerIndexes(messages: ChatMessage[]): number[] {
   let end = messages.length - 1
   if (end >= 0 && messages[end].role === 'user' && GREETING_ONLY_RE.test(messages[end].content)) {
     let probe = end
@@ -61,13 +84,9 @@ export function recentCustomerTurns(messages: ChatMessage[]): string[] {
     }
   }
 
-  const turns: string[] = []
+  const turns: number[] = []
   for (let i = end; i >= 0 && turns.length < RECENT_CUSTOMER_TURNS; i--) {
-    const content = messages[i].role === 'user' ? messages[i].content.trim() : ''
-    if (content) {
-      const limit = PHOTO_TURN_RE.test(content) ? PHOTO_TURN_CHARS : MAX_TURN_CHARS
-      turns.push(clampTurn(content, limit))
-    }
+    if (messages[i].role === 'user' && messages[i].content.trim()) turns.push(i)
   }
   return turns.reverse()
 }
@@ -83,7 +102,7 @@ function clampTurn(content: string, limit: number): string {
   return quoteLine + rest.slice(0, Math.max(0, limit - quoteLine.length))
 }
 
-const LINK_IN_TEXT_RE = /https?:\/\/[^\s"'<>()]+/gi
+const LINK_IN_TEXT_RE = /https?:\/\/[^\s"'<>()[\]]+/gi
 
 /**
  * Links in the assistant messages sent since the customer's previous turn,

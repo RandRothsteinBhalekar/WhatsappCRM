@@ -22,6 +22,7 @@ import { readCappedBody } from '@/lib/whatsapp/webhook-body'
 import { resumeAwaitingReply, runAutomationsForTrigger } from '@/lib/automations/engine'
 import { dispatchInboundToFlows } from '@/lib/flows/engine'
 import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
+import { inboundHandling } from '@/lib/ai/inbound-kind'
 import { enrichInboundMediaText } from '@/lib/ai/enrich-inbound-media'
 import {
   DELETE_DATA_HANDOFF_NOTE,
@@ -779,6 +780,7 @@ async function processMessage(
   // both see the match line rather than the caption alone.
   if (
     (contentType === 'audio' || contentType === 'image') &&
+    message.type !== 'sticker' &&
     metaMediaId
   ) {
     const enriched = await enrichInboundMediaText({
@@ -975,8 +977,10 @@ async function processMessage(
   // images when the deterministic flow runner did NOT consume the message
   // (flows win over the LLM). Awaited inside `after()`; `dispatchInboundToAiReply`
   // owns its eligibility gates + try/catch and never throws.
-  if (!contentConsumed && !interactiveReplyId && inboundText.trim()) {
+  const handling = inboundHandling(message.type, inboundText)
+  if (!contentConsumed && !interactiveReplyId && handling.kind !== 'ignore') {
     await dispatchInboundToAiReply({
+      ...(handling.kind === 'unreadable' ? { cannedReply: handling.text } : {}),
       accountId,
       conversationId: conversation.id,
       contactId: contactRecord.id,

@@ -21,11 +21,12 @@ import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
 import { enrollStockWaitlist } from '@/lib/woocommerce/waitlist'
 import {
   BUY_NOW_LABEL,
-  orderBuyTarget,
   shownFollowupTarget,
 } from '@/lib/woocommerce/buy-button'
-import { enrollPurchaseFollowup } from '@/lib/woocommerce/purchase-followup'
-import { asksToBeNotified, previousAssistantMessage, productUrlsInMessages } from './query'
+import { cancelPurchaseFollowup, enrollPurchaseFollowup } from '@/lib/woocommerce/purchase-followup'
+import { endsPurchase, isSupportIssue } from './customer-intent'
+import { rowGetsReply } from './inbound-kind'
+import { asksToBeNotified, latestUserMessage, previousAssistantMessage, productUrlsInMessages } from './query'
 
 interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -39,7 +40,15 @@ interface DispatchArgs {
    *  a typing indicator (which also marks it read) is shown while the
    *  reply is generated. Optional so older callers keep working. */
   inboundMessageId?: string
+  /** Fixed answer for a message the bot cannot read (video, file, unclear voice note). */
+  cannedReply?: string
 }
+
+const HOUR_MS = 60 * 60 * 1000
+/** After this much silence a returning customer gets a fresh reply allowance. */
+const CAP_RESET_GAP_MS = 24 * HOUR_MS
+const RATE_LIMIT_MAX_WAIT_MS = 45_000
+const QUEUE_MAX_WAIT_MS = 150_000
 
 /**
  * AI auto-reply for a freshly-arrived inbound message.
@@ -69,6 +78,7 @@ export async function dispatchInboundToAiReply(
     contactId,
     configOwnerUserId,
     inboundMessageId,
+    cannedReply,
   } = args
 
   try {
@@ -119,6 +129,10 @@ export async function dispatchInboundToAiReply(
     }
     // Cheap early-out; the authoritative cap check is the atomic claim
     // below (this read can race a concurrent inbound).
+    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation && (await isNewSession(db, conversationId))) {
+      await db.from('conversations').update({ ai_reply_count: 0 }).eq('id', conversationId)
+      conv.ai_reply_count = 0
+    }
     if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) {
       console.info(
         `[ai auto-reply] skip conv=${conversationId}: cap reached (${conv.ai_reply_count}/${config.autoReplyMaxPerConversation})`,
@@ -131,10 +145,14 @@ export async function dispatchInboundToAiReply(
     // marketing blast landing 200 replies at once) so we never run the
     // owner's key past the provider's rate limit. Over the limit → skip
     // the auto-reply; the inbound still sits in the inbox for a human.
-    const acctLimit = checkRateLimit(
-      `ai-autoreply:${accountId}`,
-      RATE_LIMITS.aiAutoReplyAccount,
-    )
+    const throttle = () => checkRateLimit(`ai-autoreply:${accountId}`, RATE_LIMITS.aiAutoReplyAccount)
+    let acctLimit = throttle()
+    // A short burst waits for the next window instead of dropping customers.
+    const waitMs = acctLimit.success ? 0 : acctLimit.reset - Date.now()
+    if (!acctLimit.success && waitMs <= RATE_LIMIT_MAX_WAIT_MS) {
+      await new Promise((r) => setTimeout(r, Math.max(0, waitMs) + 50 + Math.random() * 2000))
+      acctLimit = throttle()
+    }
     if (!acctLimit.success) {
       console.warn(
         `[ai auto-reply] account ${accountId} hit the per-account rate limit — skipping this inbound.`,
@@ -145,7 +163,34 @@ export async function dispatchInboundToAiReply(
     // Serialize per conversation so a fast follow-up waits until this
     // turn's text + photos are in the DB (avoids re-sending the same images).
     await runExclusive(conversationId, async () => {
+      // An earlier queued turn may have handed the thread over meanwhile.
+      const { data: current } = await db
+        .from('conversations')
+        .select('assigned_agent_id, ai_autoreply_disabled')
+        .eq('id', conversationId)
+        .maybeSingle()
+      if (current?.assigned_agent_id || current?.ai_autoreply_disabled) {
+        console.info(`[ai auto-reply] skip conv=${conversationId}: taken over while queued`)
+        return
+      }
+
       const messages = await buildConversationContext(db, conversationId)
+      if (cannedReply) {
+        if (previousAssistantMessage(messages) === cannedReply) return
+        if (inboundMessageId && (await hasNewerInbound(db, conversationId, inboundMessageId))) return
+        const { data: slot } = await db.rpc('claim_ai_reply_slot', {
+          conversation_id: conversationId,
+          max_replies: config.autoReplyMaxPerConversation,
+        })
+        if (slot !== true) return
+        try {
+          await engineSendText({ accountId, userId: configOwnerUserId, conversationId, contactId, text: cannedReply, aiGenerated: true })
+        } catch (err) {
+          console.error('[ai auto-reply] Meta send failed:', err)
+          await releaseClaimedReplySlot(db, conversationId)
+        }
+        return
+      }
       if (messages.length === 0) {
         console.info(`[ai auto-reply] skip conv=${conversationId}: empty context`)
         return
@@ -164,7 +209,6 @@ export async function dispatchInboundToAiReply(
         config,
         messages,
         mode: 'auto_reply',
-        contactId,
       })
 
       // Record token spend on the account's BYO key. Fire-and-forget so it
@@ -192,10 +236,15 @@ export async function dispatchInboundToAiReply(
         previousBotText: previousAssistantMessage(messages),
         waitlistConsent: asksToBeNotified(messages),
       })
+      if (!composed.handoff && inboundMessageId && (await hasNewerInbound(db, conversationId, inboundMessageId))) {
+        console.info(`[ai auto-reply] skip conv=${conversationId}: newer inbound arrived`)
+        return
+      }
+      let waitlistFailed = false
       for (const productId of finalized.waitlistIds) {
         const item = composed.retrieval.items.find((i) => i.id === productId)
         try {
-          await enrollStockWaitlist({
+          const enrolled = await enrollStockWaitlist({
             db,
             accountId,
             contactId,
@@ -205,13 +254,21 @@ export async function dispatchInboundToAiReply(
             productName: item?.name,
             permalink: item?.permalink,
           })
+          if (enrolled?.failed) waitlistFailed = true
         } catch (err) {
           // Never block the customer-facing reply on a waitlist write failure.
           console.error('[ai auto-reply] waitlist enroll failed:', err)
+          waitlistFailed = true
         }
       }
-      const text = finalized.text
-      const imaged = finalized.images
+      // One product to buy: a single message with the Buy now button.
+      const buy = composed.buyButton ?? null
+      const text = buy
+        ? buy.fallbackText
+        : waitlistFailed
+          ? "Sorry, I couldn't set up that reminder just now. Please try again in a moment."
+          : finalized.text
+      const imaged = buy ? [] : finalized.images
       if (composed.handoff || !text) {
         // The model can't (or shouldn't) answer — stop auto-replying on
         // this thread and hand it to a human. We (a) pause the bot here
@@ -233,7 +290,12 @@ export async function dispatchInboundToAiReply(
         if (config.handoffAgentId && !conv.assigned_agent_id) {
           update.assigned_agent_id = config.handoffAgentId
         }
-        await db.from('conversations').update(update).eq('id', conversationId)
+        const paused = await db.from('conversations').update(update).eq('id', conversationId)
+        if (paused?.error) {
+          console.error('[ai auto-reply] handoff pause failed:', paused.error)
+          return
+        }
+        await dropFollowup(db, accountId, conversationId)
         // Log the reason too: the bot is paused until a human clicks Resume AI,
         // so the pause must be diagnosable from the server log alone.
         const reason = composed.handoffReason ?? (composed.handoff ? 'unknown' : 'no_text')
@@ -257,14 +319,6 @@ export async function dispatchInboundToAiReply(
             console.error('[ai auto-reply] handoff confirmation send failed:', err)
           }
         }
-        return
-      }
-
-      if (
-        inboundMessageId &&
-        (await hasNewerInbound(db, conversationId, inboundMessageId))
-      ) {
-        console.info(`[ai auto-reply] skip conv=${conversationId}: newer inbound arrived`)
         return
       }
 
@@ -294,14 +348,34 @@ export async function dispatchInboundToAiReply(
       }
 
       try {
-        await engineSendText({
-          accountId,
-          userId: configOwnerUserId,
-          conversationId,
-          contactId,
-          text,
-          aiGenerated: true,
-        })
+        let buttonSent = false
+        if (buy) {
+          try {
+            await engineSendCtaUrl({
+              accountId,
+              userId: configOwnerUserId,
+              conversationId,
+              contactId,
+              bodyText: buy.body,
+              displayText: BUY_NOW_LABEL,
+              url: buy.target.checkoutUrl,
+              aiGenerated: true,
+            })
+            buttonSent = true
+          } catch (ctaErr) {
+            console.error('[ai auto-reply] buy button send failed; sending link as text:', ctaErr)
+          }
+        }
+        if (!buttonSent) {
+          await engineSendText({
+            accountId,
+            userId: configOwnerUserId,
+            conversationId,
+            contactId,
+            text,
+            aiGenerated: true,
+          })
+        }
         for (const { imageUrl, caption } of imaged) {
           try {
             await engineSendMedia({
@@ -333,29 +407,20 @@ export async function dispatchInboundToAiReply(
             }
           }
         }
-        const buyTarget = orderBuyTarget(composed.retrieval, text)
-        if (buyTarget) {
-          try {
-            await engineSendCtaUrl({
-              accountId,
-              userId: configOwnerUserId,
-              conversationId,
-              contactId,
-              bodyText: `Checkout ${buyTarget.item.name}`,
-              displayText: BUY_NOW_LABEL,
-              url: buyTarget.checkoutUrl,
-              aiGenerated: true,
-            })
-          } catch (ctaErr) {
-            console.error('[ai auto-reply] buy button send failed:', ctaErr)
-          }
+        const said = latestUserMessage(messages)
+        if (endsPurchase(said) || isSupportIssue(said)) {
+          await dropFollowup(db, accountId, conversationId)
+          return
         }
         try {
-          const followTarget = shownFollowupTarget(
-            composed.retrieval,
-            [text, ...imaged.map((img) => img.caption)].join('\n'),
-            imaged.map((img) => img.item),
-          )
+          // The button message has no link in its text, so use its product.
+          const followTarget =
+            buy?.target ??
+            shownFollowupTarget(
+              composed.retrieval,
+              [text, ...imaged.map((img) => img.caption)].join('\n'),
+              imaged.map((img) => img.item),
+            )
           if (followTarget) {
             const { data: contactRow } = await db
               .from('contacts')
@@ -396,13 +461,38 @@ export async function dispatchInboundToAiReply(
           console.error('[ai auto-reply] failed to roll back reply slot:', releaseErr)
         }
       }
-    })
+    }, { maxWaitMs: QUEUE_MAX_WAIT_MS })
   } catch (err) {
     if (err instanceof ConversationQueueTimeoutError) {
       console.warn(`[ai auto-reply] ${err.message}`)
       return
     }
     console.error('[ai auto-reply] dispatch failed:', err)
+  }
+}
+
+async function dropFollowup(db: ReturnType<typeof supabaseAdmin>, accountId: string, conversationId: string) {
+  try {
+    await cancelPurchaseFollowup(db, accountId, conversationId)
+  } catch (err) {
+    console.error('[ai auto-reply] purchase follow-up cancel failed:', err)
+  }
+}
+
+/** True when the bot last replied long ago, so this is a new visit. */
+async function isNewSession(db: ReturnType<typeof supabaseAdmin>, conversationId: string): Promise<boolean> {
+  try {
+    const { data } = await db
+      .from('messages')
+      .select('created_at')
+      .eq('conversation_id', conversationId)
+      .eq('sender_type', 'bot')
+      .order('created_at', { ascending: false })
+      .limit(1)
+    const at = data?.[0]?.created_at ? new Date(data[0].created_at as string).getTime() : NaN
+    return Number.isFinite(at) && Date.now() - at > CAP_RESET_GAP_MS
+  } catch {
+    return false
   }
 }
 
@@ -432,13 +522,18 @@ async function hasNewerInbound(
 ): Promise<boolean> {
   const { data, error } = await db
     .from('messages')
-    .select('message_id')
+    .select('message_id, content_type, content_text')
     .eq('conversation_id', conversationId)
     .eq('sender_type', 'customer')
     .order('created_at', { ascending: false })
-    .limit(1)
+    .limit(5)
   if (error || !data || data.length === 0) return false
-  return data[0].message_id !== inboundMessageId
+  // Only step aside for a message that will get a reply of its own.
+  for (const row of data as { message_id: string; content_type?: string; content_text?: string }[]) {
+    if (row.message_id === inboundMessageId) return false
+    if (rowGetsReply(row)) return true
+  }
+  return false
 }
 
 /**

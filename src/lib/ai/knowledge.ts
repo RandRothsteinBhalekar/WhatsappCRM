@@ -2,6 +2,7 @@ import type { SupabaseClient } from '@/lib/db/supabase-types'
 import type { AiConfig } from './types'
 import { chunkText } from './chunk'
 import { embedTexts, toVectorLiteral } from './embeddings'
+import { isDraftKnowledge, knowledgeQuery } from './knowledge-filter'
 
 // ============================================================
 // Knowledge base: ingest (chunk + optionally embed) and hybrid
@@ -70,6 +71,25 @@ export async function ingestDocument(
   return { keywordOnly: embedError !== null, embedError }
 }
 
+/** Chunk ids of documents still marked as drafts, and whether every document is one. */
+async function draftChunks(db: SupabaseClient, accountId: string): Promise<{ ids: Set<string>; all: boolean }> {
+  const none = { ids: new Set<string>(), all: false }
+  try {
+    const { data, error } = await db.from('ai_knowledge_documents').select('id, content').eq('account_id', accountId)
+    if (error || !Array.isArray(data)) return none
+    const docs = data as { id: string; content: string }[]
+    const drafts = docs.filter((d) => isDraftKnowledge(d.content)).map((d) => d.id)
+    if (drafts.length === 0) return none
+    if (drafts.length === docs.length) return { ids: new Set(), all: true }
+    const chunks = await db.from('ai_knowledge_chunks').select('id').in('document_id', drafts)
+    // If the draft chunks cannot be identified, send no knowledge at all.
+    if (chunks.error || !Array.isArray(chunks.data)) return { ids: new Set(), all: true }
+    return { ids: new Set((chunks.data as { id: string }[]).map((c) => c.id)), all: false }
+  } catch {
+    return none
+  }
+}
+
 /**
  * Retrieve up to `k` knowledge excerpts relevant to `queryText`.
  *
@@ -103,6 +123,10 @@ export async function retrieveKnowledge(
     return []
   }
 
+  const drafts = await draftChunks(db, accountId)
+  if (drafts.all) return []
+  const fetchCount = k + Math.min(drafts.ids.size, 50)
+
   const picked = new Map<string, string>() // id → content, preserves order
 
   // Semantic path.
@@ -113,10 +137,10 @@ export async function retrieveKnowledge(
         const { data, error } = await db.rpc('match_ai_knowledge_semantic', {
           p_account_id: accountId,
           p_query_embedding: toVectorLiteral(queryEmbedding),
-          p_match_count: k,
+          p_match_count: fetchCount,
         })
         if (!error && Array.isArray(data)) {
-          for (const row of data as MatchRow[]) picked.set(row.id, row.content)
+          for (const row of data as MatchRow[]) if (!drafts.ids.has(row.id)) picked.set(row.id, row.content)
         }
       }
     } catch (err) {
@@ -129,13 +153,13 @@ export async function retrieveKnowledge(
     try {
       const { data, error } = await db.rpc('match_ai_knowledge_fts', {
         p_account_id: accountId,
-        p_query: query,
-        p_match_count: k,
+        p_query: knowledgeQuery(query),
+        p_match_count: fetchCount,
       })
       if (!error && Array.isArray(data)) {
         for (const row of data as MatchRow[]) {
           if (picked.size >= k) break
-          if (!picked.has(row.id)) picked.set(row.id, row.content)
+          if (!picked.has(row.id) && !drafts.ids.has(row.id)) picked.set(row.id, row.content)
         }
       }
     } catch (err) {

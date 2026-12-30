@@ -146,7 +146,6 @@ describe('selectFromCatalogue — order', () => {
     ])
     const res = selectFromCatalogue(snap.items, plan, {
       citedPermalinks: [comforter.permalink],
-      customer: { name: 'Ada Lovelace', phone: '+61400000000' },
     })
     expect(plan.intent).toBe('order')
     expect(res.items.map((item) => item.id)).toEqual([comforter.id])
@@ -154,9 +153,46 @@ describe('selectFromCatalogue — order', () => {
       `https://shop.example/checkout/?add-to-cart=${comforter.id}`,
     )
     expect(res.facts.join('\n')).toMatch(/Do not hand off/)
-    expect(res.facts.join('\n')).toContain('Ada Lovelace')
-    expect(res.facts.join('\n')).toContain('+61400000000')
-    expect(res.customer).toEqual({ name: 'Ada Lovelace', phone: '+61400000000' })
+    expect(res.facts.join('\n')).not.toMatch(/Ask for their full name/)
+  })
+
+  describe('a product named in the order message', () => {
+    const byId = (id: number) => snap.items.find((i) => i.id === id)!
+    const earlier = 'Heritage Motif 7 piece set in super king'
+    const order = (turns: string[], cited: number[] = [8, 6]) =>
+      selectFromCatalogue(snap.items, planConversation(turns, { designs: snap.designs }), {
+        citedPermalinks: cited.map((id) => byId(id).permalink),
+        customerTurns: turns,
+      }).items.map((i) => i.id)
+
+    it('wins over products shown earlier', () => {
+      expect(order([earlier, 'I want to buy the Peacock Grove 4-Piece Set Clay Ember'])).toEqual([2])
+      expect(order([earlier, 'I want to buy only the Prism Luxe Ocean Blue'])).toEqual([9])
+    })
+
+    it('still wins when the order comes one message later', () => {
+      expect(
+        order([earlier, 'Prism Luxe Ocean Blue please', 'I want to buy this'], []),
+      ).toEqual([9])
+    })
+
+    it('uses the quoted product', () => {
+      expect(
+        order([earlier, `[Customer replied to: "${byId(7).name}"]\nI want to buy this`]),
+      ).toEqual([7])
+    })
+
+    it('recognises a product from an earlier Buy now button', () => {
+      const turns = ['I want to buy this']
+      const res = selectFromCatalogue(snap.items, planConversation(turns), {
+        anchorUrls: ['https://shop.example/checkout/?add-to-cart=13'],
+      })
+      expect(res.items.map((i) => i.id)).toEqual([13])
+    })
+
+    it('does not offer a sold-out product', () => {
+      expect(order(['I want to buy the Herbarium Bloom'])).toEqual([])
+    })
   })
 
   it('asks which product when nothing has been chosen', () => {

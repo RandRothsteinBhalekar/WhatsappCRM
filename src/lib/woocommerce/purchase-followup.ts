@@ -6,10 +6,17 @@ import {
 } from '@/lib/flows/meta-send'
 import { engineSendTemplate } from '@/lib/automations/meta-send'
 import { BUY_NOW_LABEL, type BuyNowTarget } from './buy-button'
+import { loadCatalogue, type CatalogueSnapshot } from './catalogue'
 import { customerHasOrderSince } from './orders'
 
 const SESSION_MS = 24 * 60 * 60 * 1000
-export const FOLLOWUP_DELAY_MS = SESSION_MS
+const HOUR_MS = 60 * 60 * 1000
+/** Inside WhatsApp's 24h window, with room for the cron interval. */
+export const FOLLOWUP_DELAY_MS = 22 * HOUR_MS
+/** A follow-up this overdue is dropped. */
+const STALE_MS = 48 * HOUR_MS
+/** One follow-up per conversation in this period. */
+const COOLDOWN_MS = 7 * 24 * HOUR_MS
 
 export interface FollowupAccountConfig {
   account_id: string
@@ -62,7 +69,8 @@ export async function enrollPurchaseFollowup(args: {
   target: BuyNowTarget
   now?: Date
 }): Promise<{ enrolled: boolean; rowId?: string }> {
-  const dueAt = new Date((args.now ?? new Date()).getTime() + FOLLOWUP_DELAY_MS).toISOString()
+  const now = (args.now ?? new Date()).getTime()
+  const dueAt = new Date(now + FOLLOWUP_DELAY_MS).toISOString()
   const { data: existing } = await args.db
     .from('purchase_followups')
     .select('id')
@@ -90,6 +98,16 @@ export async function enrollPurchaseFollowup(args: {
     return { enrolled: true, rowId: existing.id as string }
   }
 
+  const { data: recent } = await args.db
+    .from('purchase_followups')
+    .select('id')
+    .eq('account_id', args.accountId)
+    .eq('conversation_id', args.conversationId)
+    .eq('status', 'sent')
+    .gte('sent_at', new Date(now - COOLDOWN_MS).toISOString())
+    .limit(1)
+  if (Array.isArray(recent) && recent.length > 0) return { enrolled: false }
+
   const { data, error } = await args.db
     .from('purchase_followups')
     .insert({
@@ -111,6 +129,16 @@ export async function enrollPurchaseFollowup(args: {
     return { enrolled: false }
   }
   return { enrolled: true, rowId: data?.id as string | undefined }
+}
+
+/** The customer declined, bought, complained or went to the team. */
+export async function cancelPurchaseFollowup(db: SupabaseClient, accountId: string, conversationId: string): Promise<void> {
+  await db
+    .from('purchase_followups')
+    .update({ status: 'cancelled' })
+    .eq('account_id', accountId)
+    .eq('conversation_id', conversationId)
+    .eq('status', 'pending')
 }
 
 async function markStatus(
@@ -167,14 +195,16 @@ async function staffFallback(
     .eq('id', conversationId)
 }
 
+const OPT_OUT_HINT = 'Reply STOP to opt out.'
+
 function followupBody(productName: string): string {
-  return `Just checking in — ${productName} is still available. Tap Buy now if you would like to checkout.`
+  return `Just checking in — ${productName} is still available. Tap Buy now if you'd like to check out. ${OPT_OUT_HINT}`
 }
 
 export async function processAccountFollowups(
   db: SupabaseClient,
   config: FollowupAccountConfig,
-  opts: { now?: Date; dryRun?: boolean } = {},
+  opts: { now?: Date; dryRun?: boolean; loadSnapshot?: typeof loadCatalogue } = {},
 ): Promise<FollowupProcessResult> {
   const result: FollowupProcessResult = {
     checked: 0,
@@ -216,9 +246,24 @@ export async function processAccountFollowups(
   const templateName = config.followup_template_name?.trim() || null
   const language = config.followup_template_language?.trim() || 'en_US'
 
+  let snapshot: Promise<CatalogueSnapshot | null> | null = null
+  const catalogue = () =>
+    (snapshot ??= (opts.loadSnapshot ?? loadCatalogue)({ storeUrl: config.store_url, consumerKey: key, consumerSecret: secret }).catch((err) => {
+      console.error('[purchase-followup] catalogue load failed:', err)
+      return null
+    }))
+
   for (const row of (rows ?? []) as FollowupRow[]) {
     result.checked += 1
+    const close = async (status: 'skipped' | 'cancelled') => {
+      if (!opts.dryRun) await markStatus(db, row.id, status)
+      result.skipped += 1
+    }
     try {
+      if (now.getTime() - new Date(row.due_at).getTime() > STALE_MS) {
+        await close('skipped')
+        continue
+      }
       const { data: contact } = await db
         .from('contacts')
         .select('id, phone, marketing_opt_out_at')
@@ -235,10 +280,10 @@ export async function processAccountFollowups(
       if (row.conversation_id) {
         const { data: conv } = await db
           .from('conversations')
-          .select('assigned_agent_id')
+          .select('assigned_agent_id, ai_autoreply_disabled')
           .eq('id', row.conversation_id)
           .maybeSingle()
-        if (conv?.assigned_agent_id) {
+        if (conv?.assigned_agent_id || conv?.ai_autoreply_disabled) {
           if (!opts.dryRun) await markStatus(db, row.id, 'skipped')
           result.skipped += 1
           continue
@@ -265,7 +310,8 @@ export async function processAccountFollowups(
           consumerKey: key,
           consumerSecret: secret,
           phone,
-          sinceIso: row.created_at,
+          // A customer may order before the reply that queued this has landed.
+          sinceIso: new Date(new Date(row.created_at).getTime() - HOUR_MS).toISOString(),
         })
       } catch (err) {
         console.error('[purchase-followup] order lookup failed:', err)
@@ -296,31 +342,55 @@ export async function processAccountFollowups(
       const lastAt = await lastCustomerMessageAt(db, row.conversation_id)
       const inWindow = lastAt != null && now.getTime() - lastAt < SESSION_MS
 
+      // Still chatting: wait until they have gone quiet.
+      if (lastAt != null && now.getTime() - lastAt < 2 * HOUR_MS) {
+        if (!opts.dryRun) {
+          await db
+            .from('purchase_followups')
+            .update({ due_at: new Date(lastAt + FOLLOWUP_DELAY_MS).toISOString() })
+            .eq('id', row.id)
+            .eq('status', 'pending')
+        }
+        continue
+      }
+
+      const stock = await catalogue()
+      if (!stock) {
+        result.errors += 1
+        continue
+      }
+      if (!stock.items.some((i) => i.id === Number(row.woo_product_id) && i.inStock)) {
+        await close('skipped')
+        continue
+      }
+
       if (opts.dryRun) {
         result.sent += 1
         continue
       }
 
       if (inWindow) {
-        const text = followupBody(productName)
-        await engineSendText({
+        const send = {
           accountId: config.account_id,
           userId,
           conversationId: row.conversation_id,
           contactId: row.contact_id,
-          text,
           aiGenerated: true,
-        })
-        await engineSendCtaUrl({
-          accountId: config.account_id,
-          userId,
-          conversationId: row.conversation_id,
-          contactId: row.contact_id,
-          bodyText: `Checkout ${productName}`,
-          displayText: BUY_NOW_LABEL,
-          url: row.checkout_url,
-          aiGenerated: true,
-        })
+        }
+        try {
+          await engineSendCtaUrl({
+            ...send,
+            bodyText: followupBody(productName),
+            displayText: BUY_NOW_LABEL,
+            url: row.checkout_url,
+          })
+        } catch (err) {
+          console.error('[purchase-followup] buy button send failed; sending link as text:', err)
+          await engineSendText({
+            ...send,
+            text: `Just checking in — ${productName} is still available. You can check out here:\n${row.checkout_url}\n\n${OPT_OUT_HINT}`,
+          })
+        }
         await markStatus(db, row.id, 'sent')
         result.sent += 1
         continue
@@ -348,6 +418,7 @@ export async function processAccountFollowups(
           row.conversation_id,
           `Purchase follow-up pending: "${productName}" was shown but the 24h WhatsApp window is closed and no follow-up template is configured. Contact the customer.`,
         )
+        await markStatus(db, row.id, 'skipped')
       }
       result.staffFallback += 1
     } catch (err) {

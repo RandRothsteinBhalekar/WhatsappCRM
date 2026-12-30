@@ -72,9 +72,44 @@ describe('composeGroundedReply — order', () => {
     expect(reply.handoff).toBe(false)
     expect(reply.outcome).toBe('fallback')
     expect(reply.text).toContain(`checkout/?add-to-cart=${retrieval.items[0].id}`)
-    expect(reply.text).toMatch(/full name and delivery address/i)
+    expect(reply.text).not.toMatch(/full name|delivery address/i)
     expect(reply.text).toMatch(/card details/i)
+    expect(reply.buyButton?.body).toContain(retrieval.items[0].name)
+    expect(reply.buyButton?.body).not.toMatch(/https?:/)
     expect(h.generateReply).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the model wording above the Buy now button', async () => {
+    const retrieval = orderRetrieval()
+    const item = retrieval.items[0]
+    const body = `Great choice! 😊 The ${item.name} is ${item.priceLabel}. Tap Buy now to check out.`
+    h.retrieveCatalogue.mockResolvedValue(retrieval)
+    h.generateReply.mockResolvedValue({ text: body, handoff: false, usage: null })
+    const reply = await composeGroundedReply({
+      db: {} as never,
+      accountId: 'acct',
+      config,
+      messages: [{ role: 'user', content: 'Ok looks good need to place order' }],
+      mode: 'auto_reply',
+    })
+    expect(reply.buyButton?.body).toBe(body)
+    expect(reply.buyButton?.fallbackText).toContain(`add-to-cart=${item.id}`)
+    expect(h.generateReply.mock.calls[0][0].systemPrompt).not.toContain('add-to-cart=')
+  })
+
+  it('keeps the checkout link in a draft for an agent', async () => {
+    const retrieval = orderRetrieval()
+    h.retrieveCatalogue.mockResolvedValue(retrieval)
+    h.generateReply.mockResolvedValue({ text: 'Great choice!', handoff: false, usage: null })
+    const reply = await composeGroundedReply({
+      db: {} as never,
+      accountId: 'acct',
+      config,
+      messages: [{ role: 'user', content: 'Ok looks good need to place order' }],
+      mode: 'draft',
+    })
+    expect(reply.buyButton).toBeUndefined()
+    expect(reply.text).toContain(`add-to-cart=${retrieval.items[0].id}`)
   })
 })
 
